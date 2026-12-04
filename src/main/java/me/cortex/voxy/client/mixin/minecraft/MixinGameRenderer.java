@@ -21,7 +21,18 @@ public class MixinGameRenderer {
         if (VoxyConfig.CONFIG.isRenderingEnabled()
                 && !me.cortex.voxy.client.core.util.RenderPassGuard.isSecondaryPass()
                 && !me.cortex.voxy.client.core.VoxyRenderSystem.visionEffectPresent()) {
-            return Math.max(original.call(), VoxyConfig.CONFIG.sectionRenderDistance * 32F * 4F);
+            float far = VoxyConfig.CONFIG.sectionRenderDistance * 32F * 4F;
+            // 仅在存在 Sable 船体时按需扩展远裁剪面，避免污染原版 renderDistance 引发第三方倍率叠乘。
+            if (VoxyConfig.CONFIG.sableLodRendering
+                    && me.cortex.voxy.client.compat.ShipBorne.anyShipPresent()) {
+                var mc = net.minecraft.client.Minecraft.getInstance();
+                if (mc != null && mc.options != null) {
+                    float sableFar = (float) me.cortex.voxy.client.compat.sable.SableClientRenderDistance
+                            .getRenderDistanceBlocks(mc.options.getEffectiveRenderDistance()) + 256.0F;
+                    far = Math.max(far, sableFar);
+                }
+            }
+            return Math.max(original.call(), far);
         }
         return original.call();
     }

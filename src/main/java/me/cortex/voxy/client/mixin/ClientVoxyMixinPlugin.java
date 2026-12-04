@@ -87,7 +87,6 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
         //(sable.MixinSableSubLevelRenderSectionManager omitted: its sable target class was removed in
         // sable 2.0.3 and its sodium ctor target no longer matches sodium 0.8.12.)
         if (sableInstalled) {
-            mixins.add("minecraft.MixinGameRendererSableRenderDistance");
             mixins.add("sable.MixinSableReacharoundCulling");
             mixins.add("sable.MixinSableDepthShim");
         }
