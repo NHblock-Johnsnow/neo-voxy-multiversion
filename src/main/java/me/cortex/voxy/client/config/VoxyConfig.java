@@ -82,6 +82,8 @@ public class VoxyConfig {
     public int distantLittleTilesMaxChunks = 0;
     public boolean distantDomum = true;
     public int distantDomumMaxChunks = 0;
+    public boolean distantAe2Cables = true;
+    public int distantAe2CablesMaxChunks = 0;
     public int distantContraptionGpuBudgetMiB = 48;
     public int distantKineticGpuBudgetMiB = 32;
     // 画面和资源开销选项。
@@ -252,6 +254,7 @@ public class VoxyConfig {
         this.setLeafLodMode(this.getLeafLodMode());
         this.farPlayerAnimationDistance = Math.clamp(this.farPlayerAnimationDistance, 0, 32768);
         this.aeronauticsContraptionMaxChunks = Math.clamp(this.aeronauticsContraptionMaxChunks, 0, 192);
+        this.distantAe2CablesMaxChunks = Math.clamp(this.distantAe2CablesMaxChunks, 0, 192);
         this.sableLodLoadDistanceChunks = Math.clamp(this.sableLodLoadDistanceChunks, 8, 192);
         this.sableLodLoadBudget = Math.clamp(this.sableLodLoadBudget, 1, 64);
         this.biomeBlendRadius = Math.clamp(this.biomeBlendRadius, 0, 7);

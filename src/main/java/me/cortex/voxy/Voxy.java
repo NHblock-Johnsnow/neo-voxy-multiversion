@@ -153,6 +153,12 @@ public class Voxy {
             NeoForge.EVENT_BUS.register(renderer);
             LodPipelineHooks.registerTranslucent(renderer);
         }
+
+        if (ModList.get().isLoaded("ae2")) {
+            var renderer = new me.cortex.voxy.client.compat.ae2.Ae2DistantRenderer();
+            NeoForge.EVENT_BUS.register(renderer);
+            LodPipelineHooks.register(renderer);
+        }
     }
 
     private static void registerBeaconRenderer() {

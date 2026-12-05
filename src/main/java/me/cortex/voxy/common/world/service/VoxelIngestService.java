@@ -36,7 +36,8 @@ public class VoxelIngestService {
             LevelChunkSection section,
             DataLayer blockLight,
             DataLayer skyLight,
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.SectionSnapshot littleTiles) {
+            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.SectionSnapshot littleTiles,
+            me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.SectionSnapshot ae2Cables) {
     }
     private final ConcurrentLinkedDeque<IngestSection> ingestQueue = new ConcurrentLinkedDeque<>();
     private boolean accepting = true;
@@ -62,6 +63,8 @@ public class VoxelIngestService {
             me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.beginSection(task.world.getMapper(), task.world.storage, task.chunk, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.beginSection(
                     task.world.storage, task.littleTiles, task.section, task.cx, task.cy, task.cz);
+            me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.beginSection(
+                    task.world.storage, task.ae2Cables, task.section, task.cx, task.cy, task.cz);
             //Read off the section rather than the chunk's block entities: sections streamed by VSS arrive
             //with no chunk at all, and a beacon is a block whether or not its block entity is here.
             long tBeacon = me.cortex.voxy.commonImpl.VoxyProfile.begin();
@@ -88,6 +91,7 @@ public class VoxelIngestService {
             me.cortex.voxy.commonImpl.compat.CreateCopycatCompat.endSection();
             me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.endSection();
             me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.endSection();
+            me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.endSection();
             //The queue holds a ref per task rather than a one-shot markActive stamp, so a large backlog
             //on a laggy system cannot let the idle cleaner close the world out from under its own
             //pending ingests
@@ -149,6 +153,7 @@ public class VoxelIngestService {
         // entities, avoiding repeated traversal of the live block-entity map on ingest workers.
         var domumBlockEntities = DomumOrnamentumCompat.captureBlockEntitiesBySection(chunk);
         var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
+        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
 
         var lightingProvider = chunk.getLevel().getLightEngine();
         boolean gotLighting = false;
@@ -174,7 +179,8 @@ public class VoxelIngestService {
                 if (!this.queueIngest(new IngestSection(
                         chunk.getPos().x, i, chunk.getPos().z, engine, chunk,
                         domumBlockEntities.forSection(i), snapshotCustomSection(section), null, null,
-                        littleTiles == null ? null : littleTiles.section(i)))) {
+                        littleTiles == null ? null : littleTiles.section(i),
+                        ae2Cables == null ? null : ae2Cables.section(i)))) {
                     break;
                 }
             }
@@ -215,7 +221,8 @@ public class VoxelIngestService {
             if (!this.queueIngest(new IngestSection(
                     chunk.getPos().x, i, chunk.getPos().z, engine, chunk,
                     domumBlockEntities.forSection(i), snapshotCustomSection(section), bl, sl,
-                    littleTiles == null ? null : littleTiles.section(i)))) {
+                    littleTiles == null ? null : littleTiles.section(i),
+                    ae2Cables == null ? null : ae2Cables.section(i)))) {
                 break;
             }
         }
@@ -281,9 +288,11 @@ public class VoxelIngestService {
         DomumOrnamentumCompat.CapturedBlock[] domumBlockEntities =
                 DomumOrnamentumCompat.captureBlockEntities(chunk, section);
         var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
+        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
         return this.queueIngest(new IngestSection(
                 x, y, z, engine, chunk, domumBlockEntities, snapshotCustomSection(section), bl, sl,
-                littleTiles == null ? null : littleTiles.section(y)));
+                littleTiles == null ? null : littleTiles.section(y),
+                ae2Cables == null ? null : ae2Cables.section(y)));
     }
 
     public static boolean rawIngest(WorldIdentifier id, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {

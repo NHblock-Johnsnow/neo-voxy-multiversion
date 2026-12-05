@@ -41,6 +41,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
         boolean framedBlocksInstalled = ModList.get().isLoaded("framedblocks");
         boolean littleTilesInstalled = ModList.get().isLoaded("littletiles");
         boolean domumInstalled = ModList.get().isLoaded("domum_ornamentum");
+        boolean ae2Installed = ModList.get().isLoaded("ae2");
         boolean seasonsInstalled = EsCompatGate.shouldArm();
 
         var options = builder.registerModOptions("voxy", VoxyCommon.displayName(), VoxyCommon.MOD_VERSION)
@@ -53,7 +54,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                 experimentalPage(cfg, renderReload),
                 compatibilityPage(cfg, renderReload, sableInstalled, createInstalled, powerGridInstalled,
                         copycatsInstalled, simulatedInstalled, framedBlocksInstalled, littleTilesInstalled,
-                        domumInstalled, seasonsInstalled));
+                        domumInstalled, ae2Installed, seasonsInstalled));
     }
 
     /** 配置提交后执行需要即时生效的运行时操作。 */
@@ -406,7 +407,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                           boolean powerGridInstalled, boolean copycatsInstalled,
                                           boolean simulatedInstalled, boolean framedBlocksInstalled,
                                           boolean littleTilesInstalled, boolean domumInstalled,
-                                          boolean seasonsInstalled) {
+                                          boolean ae2Installed, boolean seasonsInstalled) {
         return new Page(Component.translatable("voxy.config.compat"),
                         new Group(Component.translatable("voxy.config.group.create"),
                                 new BoolOption(
@@ -582,6 +583,20 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         .setFormatter(VoxyConfigMenu::formatCreateDistance)
                                         .setImpact(OptionImpact.MEDIUM)
                         ).setEnablerInherit(s->domumInstalled),
+                        new Group(Component.translatable("voxy.config.group.ae2"),
+                                new BoolOption(
+                                        "voxy:distant_ae2_cables",
+                                        Component.translatable("voxy.config.compat.distantAe2Cables"),
+                                        ()->cfg.distantAe2Cables, v->cfg.distantAe2Cables=v)
+                                        .setImpact(OptionImpact.LOW),
+                                new IntOption(
+                                        "voxy:distant_ae2_cables_distance",
+                                        Component.translatable("voxy.config.compat.distantAe2CablesDistance"),
+                                        ()->cfg.distantAe2CablesMaxChunks, v->cfg.distantAe2CablesMaxChunks=v,
+                                        new Range(0, 192, 8))
+                                        .setFormatter(VoxyConfigMenu::formatCreateDistance)
+                                        .setImpact(OptionImpact.LOW)
+                        ).setEnablerInherit(s->ae2Installed),
                         new Group(Component.translatable("voxy.config.group.seasons"),
                                 new BoolOption(
                                         "voxy:es_snow_lod",
