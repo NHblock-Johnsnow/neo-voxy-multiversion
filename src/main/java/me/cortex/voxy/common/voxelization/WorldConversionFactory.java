@@ -180,11 +180,12 @@ public class WorldConversionFactory {
         final int[] framedBlockIds = me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.activeSectionIds();
         final long[] littleTilesHolders = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.activeHolders();
         final long[] ae2Holders = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.activeHolders();
+        final long[] mekanismHolders = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.activeHolders();
         final boolean hasVariantMappings = hasDomumMappings || copycatIds != null || framedBlockIds != null
-                || littleTilesHolders != null || ae2Holders != null;
+                || littleTilesHolders != null || ae2Holders != null || mekanismHolders != null;
         if (blockContainer.getClass() != PalettedContainer.class) {
             return convertCustomContainer(section, stateMapper, blockContainer, lightSupplier, biomes,
-                    hasDomumMappings, copycatIds, framedBlockIds, littleTilesHolders, ae2Holders);
+                    hasDomumMappings, copycatIds, framedBlockIds, littleTilesHolders, ae2Holders, mekanismHolders);
         }
 
         var blockData = ((AccessorPalettedContainer<BlockState>) (Object) blockContainer).voxy$getData();
@@ -240,6 +241,7 @@ public class WorldConversionFactory {
                     if (framedBlockIds != null) { int m = framedBlockIds[i]; if (m != 0) bId = m; }
                     if (littleTilesHolders != null && (littleTilesHolders[i >>> 6] & (1L << (i & 63))) != 0) bId = 0;
                     if (ae2Holders != null && (ae2Holders[i >>> 6] & (1L << (i & 63))) != 0) bId = 0;
+                    if (mekanismHolders != null && (mekanismHolders[i >>> 6] & (1L << (i & 63))) != 0) bId = 0;
                 }
                 sample >>>= eBits;
 
@@ -273,6 +275,7 @@ public class WorldConversionFactory {
                         if (framedBlockIds != null) { int m = framedBlockIds[i]; if (m != 0) mappedBlockId = m; }
                         if (littleTilesHolders != null && (littleTilesHolders[i >>> 6] & (1L << (i & 63))) != 0) mappedBlockId = 0;
                         if (ae2Holders != null && (ae2Holders[i >>> 6] & (1L << (i & 63))) != 0) mappedBlockId = 0;
+                        if (mekanismHolders != null && (mekanismHolders[i >>> 6] & (1L << (i & 63))) != 0) mappedBlockId = 0;
                     }
                     nonZeroCnt += mappedBlockId != 0 ? 1 : 0;
                     data[i] = Mapper.composeMappingId(light, mappedBlockId, biomes[Integer.compress(i,0b1100_1100_1100)]);
@@ -286,7 +289,7 @@ public class WorldConversionFactory {
     private static VoxelizedSection convertCustomContainer(
             VoxelizedSection section, Mapper stateMapper, PalettedContainer<BlockState> blockContainer,
             ILightingSupplier lightSupplier, int[] biomes, boolean hasDomumMappings,
-            int[] copycatIds, int[] framedBlockIds, long[] littleTilesHolders, long[] ae2Holders) {
+            int[] copycatIds, int[] framedBlockIds, long[] littleTilesHolders, long[] ae2Holders, long[] mekanismHolders) {
         int nonZeroCnt = 0;
         long[] data = section.section;
         for (int i = 0; i <= 0xFFF; i++) {
@@ -307,6 +310,10 @@ public class WorldConversionFactory {
                 }
                 if (ae2Holders != null
                         && (ae2Holders[i >>> 6] & (1L << (i & 63))) != 0) {
+                    blockId = 0;
+                }
+                if (mekanismHolders != null
+                        && (mekanismHolders[i >>> 6] & (1L << (i & 63))) != 0) {
                     blockId = 0;
                 }
             }

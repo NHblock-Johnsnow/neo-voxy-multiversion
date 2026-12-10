@@ -129,7 +129,17 @@ public final class Ae2Compat {
                 if (snapshot == null) { ACTIVE_HOLDERS.remove(); return; }
                 restoring = true;
             } else {
-                snapshot = new SectionSnapshot(sx, sy, sz, List.of(), List.of(), List.of(), new long[64]);
+                ACTIVE_HOLDERS.remove();
+                if (!Ae2Store.clearIfPresent(storage, sx, sy, sz)) return;
+                if (FMLEnvironment.dist.isClient()) {
+                    try {
+                        me.cortex.voxy.client.compat.ae2.Ae2DistantRenderer.accept(storage,
+                                new SectionSnapshot(sx, sy, sz, List.of(), List.of(), List.of(), new long[64]));
+                    } catch (Throwable t) {
+                        Logger.error("Publishing AE2 LOD section", t);
+                    }
+                }
+                return;
             }
         }
         SectionSnapshot positioned = snapshot.sx() == sx && snapshot.sy() == sy && snapshot.sz() == sz

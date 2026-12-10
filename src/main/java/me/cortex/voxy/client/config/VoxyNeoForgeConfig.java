@@ -225,6 +225,14 @@ public class VoxyNeoForgeConfig {
             .comment("Maximum AE2 cable LOD distance in chunks. 0 follows Voxy's LOD radius.")
             .defineInRange("distantAe2CablesMaxChunks", 0, 0, 192);
 
+    private static final ModConfigSpec.BooleanValue DISTANT_MEKANISM_MACHINES = BUILDER
+            .comment("Render special/large Mekanism machines (wind generators, digital miners, etc.) in the distant LOD")
+            .define("distantMekanismMachines", true);
+
+    private static final ModConfigSpec.IntValue DISTANT_MEKANISM_MACHINES_MAX_CHUNKS = BUILDER
+            .comment("Maximum Mekanism machine LOD distance in chunks. 0 follows Voxy's LOD radius.")
+            .defineInRange("distantMekanismMachinesMaxChunks", 0, 0, 192);
+
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     private VoxyNeoForgeConfig() {
@@ -277,6 +285,8 @@ public class VoxyNeoForgeConfig {
         VoxyConfig.CONFIG.distantDomumMaxChunks = DISTANT_DOMUM_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantAe2Cables = DISTANT_AE2_CABLES.get();
         VoxyConfig.CONFIG.distantAe2CablesMaxChunks = DISTANT_AE2_CABLES_MAX_CHUNKS.get();
+        VoxyConfig.CONFIG.distantMekanismMachines = DISTANT_MEKANISM_MACHINES.get();
+        VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks = DISTANT_MEKANISM_MACHINES_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.enableFarPlayerRendering = ENABLE_FAR_PLAYER_RENDERING.get();
         VoxyConfig.CONFIG.enableFarVehicleRendering = ENABLE_FAR_VEHICLE_RENDERING.get();
         VoxyConfig.CONFIG.renderFarPlayerNames = RENDER_FAR_PLAYER_NAMES.get();
@@ -333,6 +343,8 @@ public class VoxyNeoForgeConfig {
         DISTANT_DOMUM_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantDomumMaxChunks);
         DISTANT_AE2_CABLES.set(VoxyConfig.CONFIG.distantAe2Cables);
         DISTANT_AE2_CABLES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantAe2CablesMaxChunks);
+        DISTANT_MEKANISM_MACHINES.set(VoxyConfig.CONFIG.distantMekanismMachines);
+        DISTANT_MEKANISM_MACHINES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks);
         ENABLE_FAR_PLAYER_RENDERING.set(VoxyConfig.CONFIG.enableFarPlayerRendering);
         ENABLE_FAR_VEHICLE_RENDERING.set(VoxyConfig.CONFIG.enableFarVehicleRendering);
         RENDER_FAR_PLAYER_NAMES.set(VoxyConfig.CONFIG.renderFarPlayerNames);

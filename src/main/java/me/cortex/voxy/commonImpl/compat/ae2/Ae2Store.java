@@ -45,6 +45,14 @@ public final class Ae2Store {
         }
     }
 
+    public static boolean clearIfPresent(SectionStorage storage, int sx, int sy, int sz) {
+        if (storage == null || !storage.supportsAuxTable(TABLE)) return false;
+        long k = key(sx, sy, sz);
+        if (storage.getAux(TABLE, k) == null) return false;
+        storage.deleteAux(TABLE, k);
+        return true;
+    }
+
     public static Ae2Compat.SectionSnapshot load(SectionStorage storage, int sx, int sy, int sz) {
         if (storage == null || !storage.supportsAuxTable(TABLE)) return null;
         try {

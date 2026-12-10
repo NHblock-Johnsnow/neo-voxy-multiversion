@@ -77,6 +77,8 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private final Map<BlockState, FacadeVisual> facadeCache = new HashMap<>();
     private final Map<Item, SpriteVisual> partCache = new HashMap<>();
     private final SpriteVisual[] cableCache = new SpriteVisual[6 * 17];
+    private final Matrix4f transform = new Matrix4f();
+    private final short[] bakerGrid = new short[4096];
     private final ExecutorService bakeExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "Voxy AE2 cable baker");
         t.setDaemon(true);
@@ -94,7 +96,10 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private double lastCandidateDistance = -1;
     private int lastCandidateRadius = -1, worldGeneration, bakesInFlight;
 
-    public Ae2DistantRenderer() { active = this; }
+    public Ae2DistantRenderer() {
+        Arrays.fill(this.bakerGrid, (short) -1);
+        active = this;
+    }
 
     public static void accept(SectionStorage storage, Ae2Compat.SectionSnapshot snapshot) {
         Ae2DistantRenderer r = active;
@@ -178,7 +183,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantAe2CablesMaxChunks);
         double maxDistSq = maxDist * maxDist;
         boolean bound = false, curved = false;
-        var transform = new Matrix4f();
+        var transform = this.transform;
 
         try {
             for (Entry entry : this.candidates) {
@@ -318,7 +323,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             this.bakeExecutor.execute(() -> {
                 DistantMeshBuilder.CpuMesh mesh = null;
                 try {
-                    mesh = bakeMesh(snap, whiteUv, facades, parts, cables);
+                    mesh = bakeMesh(snap, whiteUv, facades, parts, cables, this.bakerGrid);
                 } catch (Throwable t) {
                     Logger.error("Baking AE2 cable LOD section " + snap.sx() + "," + snap.sy() + "," + snap.sz(), t);
                 }
@@ -526,13 +531,12 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     // ---- 异步几何烘焙与直线合并（纯后台线程，零额外堆分配） ----------
 
     private static DistantMeshBuilder.CpuMesh bakeMesh(Ae2Compat.SectionSnapshot snap, float[] whiteUv,
-                                                       FacadeVisual[] facades, SpriteVisual[] parts, SpriteVisual[] cables) {
+                                                       FacadeVisual[] facades, SpriteVisual[] parts,
+                                                       SpriteVisual[] cables, short[] grid) {
         List<Ae2Compat.CableEntry> entries = snap.entries();
         if (entries.isEmpty()) return null;
 
         int n = entries.size();
-        short[] grid = new short[4096];
-        Arrays.fill(grid, (short) -1);
         for (int i = 0; i < n; i++) grid[entries.get(i).localIndex()] = (short) i;
 
         boolean[] merged = new boolean[n];
@@ -554,6 +558,8 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         } catch (Throwable t) {
             builder.discard();
             throw t;
+        } finally {
+            for (int i = 0; i < n; i++) grid[entries.get(i).localIndex()] = -1;
         }
     }
 

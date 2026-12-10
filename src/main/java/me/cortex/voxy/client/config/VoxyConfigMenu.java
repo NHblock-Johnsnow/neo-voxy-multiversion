@@ -42,6 +42,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
         boolean littleTilesInstalled = ModList.get().isLoaded("littletiles");
         boolean domumInstalled = ModList.get().isLoaded("domum_ornamentum");
         boolean ae2Installed = ModList.get().isLoaded("ae2");
+        boolean mekanismInstalled = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.ENABLED;
         boolean seasonsInstalled = EsCompatGate.shouldArm();
 
         var options = builder.registerModOptions("voxy", VoxyCommon.displayName(), VoxyCommon.MOD_VERSION)
@@ -54,7 +55,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                 experimentalPage(cfg, renderReload),
                 compatibilityPage(cfg, renderReload, sableInstalled, createInstalled, powerGridInstalled,
                         copycatsInstalled, simulatedInstalled, framedBlocksInstalled, littleTilesInstalled,
-                        domumInstalled, ae2Installed, seasonsInstalled));
+                        domumInstalled, ae2Installed, mekanismInstalled, seasonsInstalled));
     }
 
     /** 配置提交后执行需要即时生效的运行时操作。 */
@@ -407,7 +408,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                           boolean powerGridInstalled, boolean copycatsInstalled,
                                           boolean simulatedInstalled, boolean framedBlocksInstalled,
                                           boolean littleTilesInstalled, boolean domumInstalled,
-                                          boolean ae2Installed, boolean seasonsInstalled) {
+                                          boolean ae2Installed, boolean mekanismInstalled, boolean seasonsInstalled) {
         return new Page(Component.translatable("voxy.config.compat"),
                         new Group(Component.translatable("voxy.config.group.create"),
                                 new BoolOption(
@@ -597,6 +598,20 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         .setFormatter(VoxyConfigMenu::formatCreateDistance)
                                         .setImpact(OptionImpact.LOW)
                         ).setEnablerInherit(s->ae2Installed),
+                        new Group(Component.translatable("voxy.config.group.mekanism"),
+                                new BoolOption(
+                                        "voxy:distant_mekanism_machines",
+                                        Component.translatable("voxy.config.compat.distantMekanismMachines"),
+                                        ()->cfg.distantMekanismMachines, v->cfg.distantMekanismMachines=v)
+                                        .setImpact(OptionImpact.LOW),
+                                new IntOption(
+                                        "voxy:distant_mekanism_machines_distance",
+                                        Component.translatable("voxy.config.compat.distantMekanismMachinesDistance"),
+                                        ()->cfg.distantMekanismMachinesMaxChunks, v->cfg.distantMekanismMachinesMaxChunks=v,
+                                        new Range(0, 192, 8))
+                                        .setFormatter(VoxyConfigMenu::formatCreateDistance)
+                                        .setImpact(OptionImpact.LOW)
+                        ).setEnablerInherit(s->mekanismInstalled),
                         new Group(Component.translatable("voxy.config.group.seasons"),
                                 new BoolOption(
                                         "voxy:es_snow_lod",

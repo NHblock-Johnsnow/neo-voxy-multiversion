@@ -159,6 +159,12 @@ public class Voxy {
             NeoForge.EVENT_BUS.register(renderer);
             LodPipelineHooks.register(renderer);
         }
+
+        if (me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.ENABLED) {
+            var renderer = new me.cortex.voxy.client.compat.mekanism.MekanismDistantRenderer();
+            NeoForge.EVENT_BUS.register(renderer);
+            LodPipelineHooks.register(renderer);
+        }
     }
 
     private static void registerBeaconRenderer() {
