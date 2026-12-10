@@ -233,6 +233,10 @@ public class VoxyNeoForgeConfig {
             .comment("Maximum Mekanism machine LOD distance in chunks. 0 follows Voxy's LOD radius.")
             .defineInRange("distantMekanismMachinesMaxChunks", 0, 0, 192);
 
+    private static final ModConfigSpec.IntValue DISTANT_MEKANISM_ROTOR_MAX_BLOCKS = BUILDER
+            .comment("Maximum distance in blocks for animated wind generator rotors. 0 disables rotation.")
+            .defineInRange("distantMekanismRotorMaxBlocks", 384, 0, 1024);
+
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     private VoxyNeoForgeConfig() {
@@ -287,6 +291,7 @@ public class VoxyNeoForgeConfig {
         VoxyConfig.CONFIG.distantAe2CablesMaxChunks = DISTANT_AE2_CABLES_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantMekanismMachines = DISTANT_MEKANISM_MACHINES.get();
         VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks = DISTANT_MEKANISM_MACHINES_MAX_CHUNKS.get();
+        VoxyConfig.CONFIG.distantMekanismRotorMaxBlocks = DISTANT_MEKANISM_ROTOR_MAX_BLOCKS.get();
         VoxyConfig.CONFIG.enableFarPlayerRendering = ENABLE_FAR_PLAYER_RENDERING.get();
         VoxyConfig.CONFIG.enableFarVehicleRendering = ENABLE_FAR_VEHICLE_RENDERING.get();
         VoxyConfig.CONFIG.renderFarPlayerNames = RENDER_FAR_PLAYER_NAMES.get();
@@ -345,6 +350,7 @@ public class VoxyNeoForgeConfig {
         DISTANT_AE2_CABLES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantAe2CablesMaxChunks);
         DISTANT_MEKANISM_MACHINES.set(VoxyConfig.CONFIG.distantMekanismMachines);
         DISTANT_MEKANISM_MACHINES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks);
+        DISTANT_MEKANISM_ROTOR_MAX_BLOCKS.set(VoxyConfig.CONFIG.distantMekanismRotorMaxBlocks);
         ENABLE_FAR_PLAYER_RENDERING.set(VoxyConfig.CONFIG.enableFarPlayerRendering);
         ENABLE_FAR_VEHICLE_RENDERING.set(VoxyConfig.CONFIG.enableFarVehicleRendering);
         RENDER_FAR_PLAYER_NAMES.set(VoxyConfig.CONFIG.renderFarPlayerNames);

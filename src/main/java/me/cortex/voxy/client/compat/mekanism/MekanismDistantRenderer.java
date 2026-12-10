@@ -35,6 +35,7 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.inventory.InventoryMenu;
@@ -80,6 +81,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     private static final int BUCKET_SHIFT = 3, BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
     private static final int MAX_BAKES_IN_FLIGHT = 2, MAX_UPLOADS_PER_TICK = 2;
     private static final double CANDIDATE_PADDING = 64.0;
+    private static final float DEG_PER_TICK_TO_RAD_PER_SEC = (float) (Math.PI / 9.0);
     private static final float[] SHADE_BY_DIR = {0.5f, 1.0f, 0.8f, 0.8f, 0.6f, 0.6f};
     private static volatile MekanismDistantRenderer active;
 
@@ -95,6 +97,8 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     private final Map<BlockState, ModelTemplate> templateCache = new HashMap<>();
     private final Map<ResourceLocation, SampledTexture> textureCache = new HashMap<>();
     private final Matrix4f transform = new Matrix4f();
+    private final Matrix4f rotorModel = new Matrix4f();
+    private final Matrix4f rotorTransform = new Matrix4f();
     private final ExecutorService bakeExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "Voxy Mekanism baker");
         t.setDaemon(true);
@@ -162,6 +166,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         this.bakeQueue.clear();
         this.queued.clear();
         this.cachedWhiteUv = null;
+        freeTemplateRotors();
         this.templateCache.clear();
         this.textureCache.clear();
         RenderTypeTexture.clear();
@@ -180,6 +185,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         this.storageLoaded = false;
         this.updates.clear();
         this.cachedWhiteUv = null;
+        freeTemplateRotors();
         this.templateCache.clear();
         this.textureCache.clear();
         RenderTypeTexture.clear();
@@ -193,46 +199,86 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         if (mc.level == null || mc.level != this.level) return;
         pipeline.setupAndBindOpaque(viewport);
 
-        double handoffSq = SectionHandoff.distanceSquared();
+        double vanillaDist = Math.max(0.0, mc.options.getEffectiveRenderDistance() * 16.0 - 14.0);
+        double vanillaDistSq = vanillaDist * vanillaDist;
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks);
         double maxDistSq = maxDist * maxDist;
+        int rotorMaxBlocks = VoxyConfig.CONFIG.distantMekanismRotorMaxBlocks;
+        double rotorMaxSq = (double) rotorMaxBlocks * rotorMaxBlocks;
+        double timeSec = rotorMaxBlocks > 0 ? (System.nanoTime() * 1.0e-9) : 0.0;
         boolean bound = false, curved = false;
         var transform = this.transform;
 
         try {
             for (Entry entry : this.candidates) {
                 DistantMesh mesh = entry.mesh;
-                if (mesh == null) continue;
+                RotorInstance[] rotors = entry.rotors;
+                if (mesh == null && rotors == null) continue;
                 var s = entry.snapshot;
                 double ox = s.sx() * 16.0, oy = s.sy() * 16.0, oz = s.sz() * 16.0;
                 double dx = ox + 8.0 - viewport.cameraX, dy = oy + 8.0 - viewport.cameraY, dz = oz + 8.0 - viewport.cameraZ;
-                if (dx * dx + dy * dy + dz * dz > maxDistSq) continue;
-                double fx = Math.abs(dx) + 8.0, fz = Math.abs(dz) + 8.0;
-                if (fx * fx + fz * fz < handoffSq && SectionHandoff.vanillaOwns(s.sx(), s.sy(), s.sz())) continue;
-                // 大型机器（如风力发电机）可伸出区段边界，可见性包围盒适度外扩。
-                if (!DistantVisibility.isBoxVisible(viewport, ox - 4, oy - 2, oz - 4, ox + 20, oy + 22, oz + 20)) continue;
-                if (!bound) {
-                    DistantShaders.forPipeline(pipeline, false).bind();
-                    DistantShaders.bindTextures();
-                    curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
-                    glEnable(GL_DEPTH_TEST);
-                    glDepthFunc(depthFunc);
-                    glDepthMask(true);
-                    glDisable(GL_CULL_FACE);
-                    glDisable(GL_BLEND);
-                    bound = true;
+                double distSq = dx * dx + dy * dy + dz * dz;
+                if (distSq > maxDistSq) continue;
+                if (distSq < vanillaDistSq || SectionHandoff.vanillaOwns(s.sx(), s.sy(), s.sz())) continue;
+                if (mesh != null && DistantVisibility.isBoxVisible(viewport,
+                        ox + mesh.minX, oy + mesh.minY, oz + mesh.minZ,
+                        ox + mesh.maxX, oy + mesh.maxY, oz + mesh.maxZ)) {
+                    if (!bound) {
+                        bindRendererState(pipeline, viewport, depthFunc);
+                        curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
+                        bound = true;
+                    }
+                    float tdx = (float) (ox - viewport.cameraX), tdy = (float) (oy - viewport.cameraY), tdz = (float) (oz - viewport.cameraZ);
+                    DistantShaders.uploadTranslation(transform, viewport.MVP, tdx, tdy, tdz, curved);
+                    if (curved) transform.set(viewport.MVP).translate(tdx, tdy, tdz);
+                    mesh.drawThin(viewport, transform, ox, oy, oz);
                 }
-                float tdx = (float) (ox - viewport.cameraX), tdy = (float) (oy - viewport.cameraY), tdz = (float) (oz - viewport.cameraZ);
-                DistantShaders.uploadTranslation(transform, viewport.MVP, tdx, tdy, tdz, curved);
-                if (curved) transform.set(viewport.MVP).translate(tdx, tdy, tdz);
-                mesh.drawThin(viewport, transform, ox, oy, oz);
+                if (rotors != null) {
+                    if (!bound) {
+                        bindRendererState(pipeline, viewport, depthFunc);
+                        curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
+                        bound = true;
+                    }
+                    boolean animate = rotorMaxBlocks > 0 && distSq <= rotorMaxSq;
+                    for (RotorInstance r : rotors) {
+                        float rdx = (float) (ox + r.wx - viewport.cameraX);
+                        float rdy = (float) (oy + r.wy - viewport.cameraY);
+                        float rdz = (float) (oz + r.wz - viewport.cameraZ);
+                        float angle = animate ? (float) ((timeSec * r.radPerSec + r.phase) % (Math.PI * 2.0)) : r.phase;
+                        this.rotorModel.translation(rdx, rdy, rdz).rotate(angle, r.ax, r.ay, r.az);
+                        DistantShaders.uploadModel(this.rotorTransform, viewport.MVP, this.rotorModel, curved);
+                        if (curved) this.rotorTransform.set(viewport.MVP).mul(this.rotorModel);
+                        r.mesh.drawThin(viewport, this.rotorTransform, ox + r.wx, oy + r.wy, oz + r.wz);
+                    }
+                }
             }
         } finally {
             if (bound) {
                 glUseProgram(0);
                 glBindVertexArray(0);
                 glEnable(GL_CULL_FACE);
+                glStencilFunc(GL_EQUAL, 1, 0x1);
+                glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
             }
+        }
+    }
+
+    private static void bindRendererState(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
+        DistantShaders.forPipeline(pipeline, false).bind();
+        DistantShaders.bindTextures();
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(depthFunc);
+        glDepthMask(true);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 3, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    }
+
+    private void freeTemplateRotors() {
+        for (ModelTemplate tpl : this.templateCache.values()) {
+            if (tpl != null && tpl.rotor != null) tpl.rotor.mesh.free();
         }
     }
 
@@ -330,6 +376,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             }
             MekanismCompat.SectionSnapshot snap = entry.snapshot;
             ModelTemplate[] templates = resolveTemplates(snap.statePalette(), whiteUv);
+            RotorInstance[] rotors = collectRotors(snap, templates);
             int gen = this.worldGeneration;
             this.baking.add(key);
             this.bakesInFlight++;
@@ -340,7 +387,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
                 } catch (Throwable t) {
                     Logger.error("Baking Mekanism LOD section " + snap.sx() + "," + snap.sy() + "," + snap.sz(), t);
                 }
-                this.completedBakes.add(new BakeResult(key, gen, snap, mesh));
+                this.completedBakes.add(new BakeResult(key, gen, snap, mesh, rotors));
             });
         }
     }
@@ -358,8 +405,9 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             }
             entry.closeMesh();
             entry.mesh = DistantMeshBuilder.upload(r.mesh);
+            entry.rotors = r.rotors;
             entry.baked = true;
-            if (entry.mesh != null) this.residentMeshes.add(entry);
+            if (entry.mesh != null || entry.rotors != null) this.residentMeshes.add(entry);
             else this.residentMeshes.remove(entry);
             uploads++;
         }
@@ -410,11 +458,11 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         if (state.getRenderShape() != RenderShape.ENTITYBLOCK_ANIMATED) {
             appendBlockModel(mc, state, acc);
         }
-        appendBlockEntityRenderer(mc, state, whiteUv, acc);
-        if (acc.vertexCount == 0) {
+        RotorTemplate rotor = appendBlockEntityRenderer(mc, state, whiteUv, acc);
+        if (acc.vertexCount == 0 && rotor == null) {
             appendItemModel(mc, state, acc);
         }
-        return acc.finish();
+        return acc.finish(rotor);
     }
 
     private static void appendBlockModel(Minecraft mc, BlockState state, TemplateAccumulator acc) {
@@ -468,20 +516,27 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private void appendBlockEntityRenderer(Minecraft mc, BlockState state, float[] whiteUv, TemplateAccumulator acc) {
-        if (!(state.getBlock() instanceof EntityBlock eb)) return;
+    private RotorTemplate appendBlockEntityRenderer(Minecraft mc, BlockState state, float[] whiteUv, TemplateAccumulator acc) {
+        if (!(state.getBlock() instanceof EntityBlock eb)) return null;
         BlockEntity be;
         try {
             be = eb.newBlockEntity(BlockPos.ZERO, state);
         } catch (Throwable ignored) {
-            return;
+            return null;
         }
-        if (be == null) return;
+        if (be == null) return null;
         if (mc.level != null) {
             try { be.setLevel(mc.level); } catch (Throwable ignored) {}
         }
         BlockEntityRenderer renderer = mc.getBlockEntityRenderDispatcher().getRenderer(be);
-        if (renderer == null) return;
+        if (renderer == null) return null;
+
+        String path = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+        Field angleField = path.contains("wind_generator") ? ANGLE_FIELD_CACHE.get(be.getClass()).orElse(null) : null;
+        if (angleField != null) {
+            RotorTemplate split = tryCaptureSplitWindGenerator(be, renderer, angleField, whiteUv, acc);
+            if (split != null) return split;
+        }
 
         var capture = new CaptureBufferSource(acc, whiteUv, this::sampleTexture);
         try {
@@ -490,6 +545,226 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         } catch (Throwable ignored) {
             // 部分机器无完整服务端 NBT 时可能跳过部分子部件，已捕获的几何仍保留。
         }
+        return null;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private RotorTemplate tryCaptureSplitWindGenerator(BlockEntity be, BlockEntityRenderer renderer, Field angleField,
+                                                       float[] whiteUv, TemplateAccumulator outStatic) {
+        var pass0 = new TemplateAccumulator();
+        var pass1 = new TemplateAccumulator();
+        try {
+            setAngleField(angleField, be, 0.0);
+            var cap0 = new CaptureBufferSource(pass0, whiteUv, this::sampleTexture);
+            renderer.render(be, 0.0f, new PoseStack(), cap0, LightTexture.pack(15, 15), OverlayTexture.NO_OVERLAY);
+            cap0.flushAll();
+
+            captureAnglePass(be, renderer, angleField, 180.0, pass1, whiteUv);
+            int axis180 = detectRotationAxis(pass0, pass1);
+            if (axis180 < 0 || !midpointsConverge(pass0, pass1, axis180)) {
+                pass1.vertexCount = 0;
+                captureAnglePass(be, renderer, angleField, Math.PI, pass1, whiteUv);
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+        int vc = (Math.min(pass0.vertexCount, pass1.vertexCount) / 4) * 4;
+        if (vc == 0 || pass0.vertexCount != pass1.vertexCount) return null;
+
+        // 仅统计移动的扇叶四边形，绝不把静止塔身混入轴心与包围盒。
+        int movingQuads = 0;
+        double sumDx = 0, sumDy = 0, sumDz = 0;
+        double sumCx = 0, sumCy = 0, sumCz = 0;
+        double minX = Double.POSITIVE_INFINITY, minY = minX, minZ = minX;
+        double maxX = Double.NEGATIVE_INFINITY, maxY = maxX, maxZ = maxX;
+        boolean[] isMovingQuad = new boolean[vc / 4];
+
+        for (int q = 0; q < isMovingQuad.length; q++) {
+            boolean moved = false;
+            int base = q * 4;
+            for (int v = 0; v < 4; v++) {
+                int p = (base + v) * 3;
+                if (Math.abs(pass1.xyz[p] - pass0.xyz[p]) > 1.0e-3
+                        || Math.abs(pass1.xyz[p + 1] - pass0.xyz[p + 1]) > 1.0e-3
+                        || Math.abs(pass1.xyz[p + 2] - pass0.xyz[p + 2]) > 1.0e-3) {
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) continue;
+            isMovingQuad[q] = true;
+            movingQuads++;
+            for (int v = 0; v < 4; v++) {
+                int p = (base + v) * 3;
+                float x0 = pass0.xyz[p], y0 = pass0.xyz[p + 1], z0 = pass0.xyz[p + 2];
+                float x1 = pass1.xyz[p], y1 = pass1.xyz[p + 1], z1 = pass1.xyz[p + 2];
+                sumDx += Math.abs(x1 - x0);
+                sumDy += Math.abs(y1 - y0);
+                sumDz += Math.abs(z1 - z0);
+                sumCx += (x0 + x1) * 0.5;
+                sumCy += (y0 + y1) * 0.5;
+                sumCz += (z0 + z1) * 0.5;
+                minX = Math.min(minX, Math.min(x0, x1));
+                minY = Math.min(minY, Math.min(y0, y1));
+                minZ = Math.min(minZ, Math.min(z0, z1));
+                maxX = Math.max(maxX, Math.max(x0, x1));
+                maxY = Math.max(maxY, Math.max(y0, y1));
+                maxZ = Math.max(maxZ, Math.max(z0, z1));
+            }
+        }
+        if (movingQuads == 0) return null;
+
+        // 位移总和最小的轴即为旋转轴；在垂直旋转轴的 2D 平面内检查中点是否收敛。
+        float ax = 0, ay = 0, az = 0;
+        int axisIdx;
+        if (sumDx <= sumDy && sumDx <= sumDz) { ax = 1.0f; axisIdx = 0; }
+        else if (sumDy <= sumDx && sumDy <= sumDz) { ay = 1.0f; axisIdx = 1; }
+        else { az = 1.0f; axisIdx = 2; }
+
+        double mVerts = movingQuads * 4.0;
+        boolean converged = midpointsConverge(pass0, pass1, axisIdx);
+        float px = converged ? (float) (sumCx / mVerts) : (float) ((minX + maxX) * 0.5);
+        float py = converged ? (float) (sumCy / mVerts) : (float) ((minY + maxY) * 0.5);
+        float pz = converged ? (float) (sumCz / mVerts) : (float) ((minZ + maxZ) * 0.5);
+        if (axisIdx == 0) px = (float) ((minX + maxX) * 0.5);
+        else if (axisIdx == 1) py = (float) ((minY + maxY) * 0.5);
+        else pz = (float) ((minZ + maxZ) * 0.5);
+
+        DistantMeshBuilder rotorBuilder = new DistantMeshBuilder(true);
+        try {
+            for (int q = 0; q < isMovingQuad.length; q++) {
+                int base = q * 4;
+                if (isMovingQuad[q]) {
+                    for (int v = 0; v < 4; v++) {
+                        int i = base + v, p = i * 3, u = i * 2;
+                        rotorBuilder.rawVertex(pass0.xyz[p] - px, pass0.xyz[p + 1] - py, pass0.xyz[p + 2] - pz,
+                                pass0.uv[u], pass0.uv[u + 1], 15, 0, pass0.shade[i], pass0.face[i], pass0.rgb[i]);
+                    }
+                } else {
+                    for (int v = 0; v < 4; v++) {
+                        int i = base + v, p = i * 3, u = i * 2;
+                        outStatic.add(pass0.xyz[p], pass0.xyz[p + 1], pass0.xyz[p + 2],
+                                pass0.uv[u], pass0.uv[u + 1], pass0.shade[i], pass0.face[i], pass0.rgb[i]);
+                    }
+                }
+            }
+            DistantMesh rotorMesh = rotorBuilder.build();
+            return rotorMesh == null ? null : new RotorTemplate(rotorMesh, px, py, pz, ax, ay, az);
+        } catch (Throwable t) {
+            rotorBuilder.discard();
+            return null;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void captureAnglePass(BlockEntity be, BlockEntityRenderer renderer, Field angleField, double angle,
+                                  TemplateAccumulator acc, float[] whiteUv) throws IllegalAccessException {
+        setAngleField(angleField, be, angle);
+        var cap = new CaptureBufferSource(acc, whiteUv, this::sampleTexture);
+        renderer.render(be, 0.0f, new PoseStack(), cap, LightTexture.pack(15, 15), OverlayTexture.NO_OVERLAY);
+        cap.flushAll();
+    }
+
+    private static int detectRotationAxis(TemplateAccumulator pass0, TemplateAccumulator pass1) {
+        int vc = (Math.min(pass0.vertexCount, pass1.vertexCount) / 4) * 4;
+        if (vc == 0 || pass0.vertexCount != pass1.vertexCount) return -1;
+        double sumDx = 0, sumDy = 0, sumDz = 0;
+        boolean anyMoved = false;
+        for (int i = 0; i < vc; i++) {
+            int p = i * 3;
+            double dx = Math.abs(pass1.xyz[p] - pass0.xyz[p]);
+            double dy = Math.abs(pass1.xyz[p + 1] - pass0.xyz[p + 1]);
+            double dz = Math.abs(pass1.xyz[p + 2] - pass0.xyz[p + 2]);
+            if (dx <= 1.0e-3 && dy <= 1.0e-3 && dz <= 1.0e-3) continue;
+            anyMoved = true;
+            sumDx += dx; sumDy += dy; sumDz += dz;
+        }
+        if (!anyMoved) return -1;
+        if (sumDx <= sumDy && sumDx <= sumDz) return 0;
+        return sumDy <= sumDx && sumDy <= sumDz ? 1 : 2;
+    }
+
+    private static boolean midpointsConverge(TemplateAccumulator pass0, TemplateAccumulator pass1, int axis) {
+        int vc = (Math.min(pass0.vertexCount, pass1.vertexCount) / 4) * 4;
+        double sumCx = 0, sumCy = 0, sumCz = 0;
+        int movedCount = 0;
+        for (int i = 0; i < vc; i++) {
+            int p = i * 3;
+            float x0 = pass0.xyz[p], y0 = pass0.xyz[p + 1], z0 = pass0.xyz[p + 2];
+            float x1 = pass1.xyz[p], y1 = pass1.xyz[p + 1], z1 = pass1.xyz[p + 2];
+            if (Math.abs(x1 - x0) <= 1.0e-3 && Math.abs(y1 - y0) <= 1.0e-3 && Math.abs(z1 - z0) <= 1.0e-3) continue;
+            sumCx += (x0 + x1) * 0.5;
+            sumCy += (y0 + y1) * 0.5;
+            sumCz += (z0 + z1) * 0.5;
+            movedCount++;
+        }
+        if (movedCount == 0) return false;
+        double mx = sumCx / movedCount, my = sumCy / movedCount, mz = sumCz / movedCount;
+        double maxPlaneDevSq = 0;
+        for (int i = 0; i < vc; i++) {
+            int p = i * 3;
+            float x0 = pass0.xyz[p], y0 = pass0.xyz[p + 1], z0 = pass0.xyz[p + 2];
+            float x1 = pass1.xyz[p], y1 = pass1.xyz[p + 1], z1 = pass1.xyz[p + 2];
+            if (Math.abs(x1 - x0) <= 1.0e-3 && Math.abs(y1 - y0) <= 1.0e-3 && Math.abs(z1 - z0) <= 1.0e-3) continue;
+            double dx = (x0 + x1) * 0.5 - mx, dy = (y0 + y1) * 0.5 - my, dz = (z0 + z1) * 0.5 - mz;
+            // 仅计算垂直于旋转轴的 2D 旋转平面内的偏移，忽略轮毂沿旋转轴本身的厚度。
+            double planeDevSq = switch (axis) {
+                case 0 -> dy * dy + dz * dz;
+                case 1 -> dx * dx + dz * dz;
+                default -> dx * dx + dy * dy;
+            };
+            maxPlaneDevSq = Math.max(maxPlaneDevSq, planeDevSq);
+        }
+        return maxPlaneDevSq < 0.01;
+    }
+
+    private static void setAngleField(Field f, Object target, double angle) throws IllegalAccessException {
+        if (f.getType() == float.class) f.setFloat(target, (float) angle);
+        else f.setDouble(target, angle);
+    }
+
+    private static final ClassValue<Optional<Field>> ANGLE_FIELD_CACHE = new ClassValue<>() {
+        @Override
+        protected Optional<Field> computeValue(Class<?> type) {
+            for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+                for (String name : new String[]{"angle", "currentAngle", "bladeAngle", "rotorAngle"}) {
+                    try {
+                        Field f = c.getDeclaredField(name);
+                        if (f.getType() == double.class || f.getType() == float.class) {
+                            f.setAccessible(true);
+                            return Optional.of(f);
+                        }
+                    } catch (NoSuchFieldException ignored) {}
+                }
+            }
+            return Optional.empty();
+        }
+    };
+
+    private RotorInstance[] collectRotors(MekanismCompat.SectionSnapshot snap, ModelTemplate[] templates) {
+        int count = 0;
+        for (MekanismCompat.MachineEntry e : snap.entries()) {
+            int sIdx = e.stateIdx();
+            if (sIdx >= 0 && sIdx < templates.length && templates[sIdx] != null && templates[sIdx].rotor != null) count++;
+        }
+        if (count == 0) return null;
+        int minBuild = this.level != null ? this.level.getMinBuildHeight() : -64;
+        int worldHeight = this.level != null ? Math.max(1, this.level.getMaxBuildHeight() - minBuild) : 384;
+        var out = new RotorInstance[count];
+        int k = 0;
+        for (MekanismCompat.MachineEntry e : snap.entries()) {
+            int sIdx = e.stateIdx();
+            if (sIdx < 0 || sIdx >= templates.length || templates[sIdx] == null || templates[sIdx].rotor == null) continue;
+            RotorTemplate rt = templates[sIdx].rotor;
+            int idx = e.localIndex();
+            int lx = idx & 15, lz = (idx >>> 4) & 15, ly = (idx >>> 8) & 15;
+            int yHub = (int) Math.floor(snap.sy() * 16.0 + ly + rt.py);
+            float degPerTick = Math.max(0.0f, 32.0f * (yHub - minBuild) / worldHeight);
+            float radPerSec = degPerTick * DEG_PER_TICK_TO_RAD_PER_SEC;
+            float phase = ((idx * 2654435761L) & 0xFFFF) * (6.2831853f / 65536.0f);
+            out[k++] = new RotorInstance(rt.mesh, lx + rt.px, ly + rt.py, lz + rt.pz, rt.ax, rt.ay, rt.az, phase, radPerSec);
+        }
+        return out;
     }
 
     private SampledTexture sampleTexture(ResourceLocation id) {
@@ -503,14 +778,15 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             if (res.isPresent()) {
                 try (InputStream in = res.get().open(); NativeImage img = NativeImage.read(in)) {
                     int w = img.getWidth(), h = img.getHeight();
-                    int[] rgb = new int[w * h];
+                    int[] argb = new int[w * h];
                     for (int y = 0; y < h; y++) {
                         for (int x = 0; x < w; x++) {
                             int abgr = img.getPixelRGBA(x, y);
-                            rgb[y * w + x] = ((abgr & 0xFF) << 16) | (((abgr >>> 8) & 0xFF) << 8) | ((abgr >>> 16) & 0xFF);
+                            argb[y * w + x] = ((abgr >>> 24) << 24)
+                                    | ((abgr & 0xFF) << 16) | (((abgr >>> 8) & 0xFF) << 8) | ((abgr >>> 16) & 0xFF);
                         }
                     }
-                    loaded = new SampledTexture(w, h, rgb);
+                    loaded = new SampledTexture(w, h, argb);
                 } catch (Throwable ignored) {}
             }
         }
@@ -532,7 +808,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
                 if (tpl == null || tpl.vertexCount < 4) continue;
                 int idx = e.localIndex();
                 float lx = idx & 15, lz = (idx >>> 4) & 15, ly = (idx >>> 8) & 15;
-                int sky = (e.light() >>> 4) & 15, block = e.light() & 15;
+                int sky = (e.light() >>> 4) & 15, block = (tpl.rotor != null && sky > 0) ? 0 : (e.light() & 15);
                 for (int i = 0; i < tpl.vertexCount; i++) {
                     int p = i * 3, uvOff = i * 2;
                     builder.rawVertex(tpl.xyz[p] + lx, tpl.xyz[p + 1] + ly, tpl.xyz[p + 2] + lz,
@@ -572,7 +848,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         }
 
         void flushAll() {
-            for (CaptureConsumer c : this.consumers.values()) if (c != null) c.flushPending();
+            for (CaptureConsumer c : this.consumers.values()) if (c != null) c.flushQuad();
         }
     }
 
@@ -582,37 +858,77 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         private final boolean atlas;
         private final SampledTexture sampled;
         private final Vector3f normalScratch = new Vector3f();
-        private boolean pending;
+        private final float[] qx = new float[4], qy = new float[4], qz = new float[4], qu = new float[4], qv = new float[4];
+        private final float[] qnx = new float[4], qny = new float[4], qnz = new float[4];
+        private final int[] qrgb = new int[4];
+        private int count;
         private float x, y, z, u, v, nx, ny = 1, nz;
         private int rgb = 0xFFFFFF;
+        private boolean hasCurrent;
 
         CaptureConsumer(TemplateAccumulator acc, float[] whiteUv, boolean atlas, SampledTexture sampled) {
             this.acc = acc; this.whiteUv = whiteUv; this.atlas = atlas; this.sampled = sampled;
         }
 
-        void flushPending() {
-            if (!this.pending) return;
-            int dirIdx;
-            if (this.ny > 0.6f) dirIdx = 1;
-            else if (this.ny < -0.6f) dirIdx = 0;
-            else if (Math.abs(this.nz) > Math.abs(this.nx)) dirIdx = this.nz > 0 ? 3 : 2;
-            else dirIdx = this.nx > 0 ? 5 : 4;
-
-            float fu = this.atlas ? this.u : this.whiteUv[0];
-            float fv = this.atlas ? this.v : this.whiteUv[1];
-            int color = this.rgb;
-            if (!this.atlas && this.sampled != null) {
-                color = multiplyRgb(color, this.sampled.sample(this.u, this.v));
+        private void pushCurrent() {
+            if (!this.hasCurrent) return;
+            int idx = this.count;
+            this.qx[idx] = this.x; this.qy[idx] = this.y; this.qz[idx] = this.z;
+            this.qu[idx] = this.u; this.qv[idx] = this.v;
+            this.qnx[idx] = this.nx; this.qny[idx] = this.ny; this.qnz[idx] = this.nz;
+            this.qrgb[idx] = this.rgb;
+            this.count = idx + 1;
+            this.hasCurrent = false;
+            if (this.count == 4) {
+                flushQuad();
             }
-            this.acc.add(this.x, this.y, this.z, fu, fv, SHADE_BY_DIR[dirIdx], (byte) dirIdx, color);
-            this.pending = false;
+        }
+
+        void flushQuad() {
+            pushCurrent();
+            if (this.count < 4) {
+                this.count = 0;
+                return;
+            }
+            this.count = 0;
+            // 优先使用模型变换后的法线；若缺失或退化，则对顺时针(CW)绕序的边向量叉乘取反得到外法向。
+            float fnx = this.qnx[0] + this.qnx[1] + this.qnx[2] + this.qnx[3];
+            float fny = this.qny[0] + this.qny[1] + this.qny[2] + this.qny[3];
+            float fnz = this.qnz[0] + this.qnz[1] + this.qnz[2] + this.qnz[3];
+            if (fnx * fnx + fny * fny + fnz * fnz < 1.0e-6f) {
+                float ax = this.qx[1] - this.qx[0], ay = this.qy[1] - this.qy[0], az = this.qz[1] - this.qz[0];
+                float bx = this.qx[2] - this.qx[0], by = this.qy[2] - this.qy[0], bz = this.qz[2] - this.qz[0];
+                fnx = -(ay * bz - az * by);
+                fny = -(az * bx - ax * bz);
+                fnz = -(ax * by - ay * bx);
+            }
+            int dirIdx;
+            if (fnx * fnx + fny * fny + fnz * fnz < 1.0e-10f) dirIdx = 1;
+            else if (Math.abs(fny) >= Math.abs(fnx) && Math.abs(fny) >= Math.abs(fnz)) dirIdx = fny >= 0 ? 1 : 0;
+            else if (Math.abs(fnz) >= Math.abs(fnx)) dirIdx = fnz >= 0 ? 3 : 2;
+            else dirIdx = fnx >= 0 ? 5 : 4;
+            float shade = SHADE_BY_DIR[dirIdx];
+
+            int sampledColor = 0xFFFFFF;
+            if (!this.atlas && this.sampled != null) {
+                sampledColor = this.sampled.sampleQuad(
+                        this.qu[0], this.qv[0], this.qu[1], this.qv[1],
+                        this.qu[2], this.qv[2], this.qu[3], this.qv[3]);
+            }
+
+            for (int i = 0; i < 4; i++) {
+                float fu = this.atlas ? this.qu[i] : this.whiteUv[0];
+                float fv = this.atlas ? this.qv[i] : this.whiteUv[1];
+                int color = (!this.atlas && this.sampled != null) ? multiplyRgb(this.qrgb[i], sampledColor) : this.qrgb[i];
+                this.acc.add(this.qx[i], this.qy[i], this.qz[i], fu, fv, shade, (byte) dirIdx, color);
+            }
         }
 
         @Override public VertexConsumer addVertex(float x, float y, float z) {
-            flushPending();
+            pushCurrent();
             this.x = x; this.y = y; this.z = z;
-            this.u = 0; this.v = 0; this.nx = 0; this.ny = 1; this.nz = 0; this.rgb = 0xFFFFFF;
-            this.pending = true;
+            this.u = 0; this.v = 0; this.nx = 0; this.ny = 0; this.nz = 0; this.rgb = 0xFFFFFF;
+            this.hasCurrent = true;
             return this;
         }
 
@@ -698,12 +1014,37 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         return (r << 16) | (g << 8) | bl;
     }
 
-    private record SampledTexture(int width, int height, int[] rgb) {
-        int sample(float u, float v) {
+    private record SampledTexture(int width, int height, int[] argb) {
+        int sampleQuad(float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3) {
+            float cu = (u0 + u1 + u2 + u3) * 0.25f;
+            float cv = (v0 + v1 + v2 + v3) * 0.25f;
+            int c = samplePixel(cu, cv);
+            if ((c >>> 24) >= 128) return c & 0xFFFFFF;
+            // 中心为透明镂空时，取向中心收缩 50% 的 4 个内插点，避免边缘黑/透明像素污染整面。
+            long sr = 0, sg = 0, sb = 0;
+            int hits = 0;
+            float[] us = {u0, u1, u2, u3};
+            float[] vs = {v0, v1, v2, v3};
+            for (int i = 0; i < 4; i++) {
+                int p = samplePixel((us[i] + cu) * 0.5f, (vs[i] + cv) * 0.5f);
+                if ((p >>> 24) >= 128) {
+                    sr += (p >>> 16) & 255;
+                    sg += (p >>> 8) & 255;
+                    sb += p & 255;
+                    hits++;
+                }
+            }
+            if (hits > 0) {
+                return ((int) (sr / hits) << 16) | ((int) (sg / hits) << 8) | (int) (sb / hits);
+            }
+            return 0x909090;
+        }
+
+        private int samplePixel(float u, float v) {
             float fu = u - (float) Math.floor(u), fv = v - (float) Math.floor(v);
             int px = Math.clamp((int) (fu * this.width), 0, this.width - 1);
             int py = Math.clamp((int) (fv * this.height), 0, this.height - 1);
-            return this.rgb[py * this.width + px];
+            return this.argb[py * this.width + px];
         }
     }
 
@@ -728,17 +1069,23 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             this.shade[i] = s; this.face[i] = f; this.rgb[i] = c;
         }
 
-        ModelTemplate finish() {
+        ModelTemplate finish(RotorTemplate rotor) {
             int quads = this.vertexCount / 4;
             int vc = quads * 4;
-            return vc == 0 ? ModelTemplate.EMPTY : new ModelTemplate(vc,
+            return vc == 0 && rotor == null ? ModelTemplate.EMPTY : new ModelTemplate(vc,
                     Arrays.copyOf(this.xyz, vc * 3), Arrays.copyOf(this.uv, vc * 2),
-                    Arrays.copyOf(this.shade, vc), Arrays.copyOf(this.face, vc), Arrays.copyOf(this.rgb, vc));
+                    Arrays.copyOf(this.shade, vc), Arrays.copyOf(this.face, vc), Arrays.copyOf(this.rgb, vc), rotor);
         }
     }
 
-    private record ModelTemplate(int vertexCount, float[] xyz, float[] uv, float[] shade, byte[] face, int[] rgb) {
-        static final ModelTemplate EMPTY = new ModelTemplate(0, new float[0], new float[0], new float[0], new byte[0], new int[0]);
+    private record RotorTemplate(DistantMesh mesh, float px, float py, float pz, float ax, float ay, float az) {}
+    private record RotorInstance(DistantMesh mesh, float wx, float wy, float wz,
+                                 float ax, float ay, float az, float phase, float radPerSec) {}
+
+    private record ModelTemplate(int vertexCount, float[] xyz, float[] uv, float[] shade, byte[] face, int[] rgb,
+                                 RotorTemplate rotor) {
+        static final ModelTemplate EMPTY = new ModelTemplate(0, new float[0], new float[0], new float[0],
+                new byte[0], new int[0], null);
     }
 
     private static long bucketKey(int sx, int sz) {
@@ -762,13 +1109,19 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     }
 
     private record Update(SectionStorage storage, MekanismCompat.SectionSnapshot snapshot) {}
-    private record BakeResult(long key, int generation, MekanismCompat.SectionSnapshot snapshot, DistantMeshBuilder.CpuMesh mesh) {}
+    private record BakeResult(long key, int generation, MekanismCompat.SectionSnapshot snapshot,
+                              DistantMeshBuilder.CpuMesh mesh, RotorInstance[] rotors) {}
 
     private static final class Entry {
         MekanismCompat.SectionSnapshot snapshot;
         DistantMesh mesh;
+        RotorInstance[] rotors;
         boolean baked;
         Entry(MekanismCompat.SectionSnapshot snapshot) { this.snapshot = snapshot; }
-        void closeMesh() { if (this.mesh != null) { this.mesh.free(); this.mesh = null; } this.baked = false; }
+        void closeMesh() {
+            if (this.mesh != null) { this.mesh.free(); this.mesh = null; }
+            this.rotors = null;
+            this.baked = false;
+        }
     }
 }

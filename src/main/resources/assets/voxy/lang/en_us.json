@@ -149,6 +149,8 @@
   "voxy.config.compat.distantMekanismMachines.tooltip": "Render large or special Mekanism machines (such as wind generators and digital miners) with multi-level LOD beyond vanilla view distance.",
   "voxy.config.compat.distantMekanismMachinesDistance": "Distant Mekanism machine distance",
   "voxy.config.compat.distantMekanismMachinesDistance.tooltip": "Maximum Mekanism machine LOD distance in chunks. Follow LOD uses Voxy's LOD radius.",
+  "voxy.config.compat.distantMekanismRotorDistance": "Wind generator rotor spin distance",
+  "voxy.config.compat.distantMekanismRotorDistance.tooltip": "Maximum distance in blocks for animated wind generator blades in the LOD. Beyond this distance blades freeze in place to save performance; Off freezes all LOD blades.",
   "voxy.config.compat.distanceFollowLod": "Follow LOD",
   "voxy.config.compat.distanceChunks": "%s chunks",
   "voxy.config.compat.esSnowLod": "Seasonal snow LOD",

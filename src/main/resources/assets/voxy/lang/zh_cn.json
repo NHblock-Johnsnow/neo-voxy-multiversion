@@ -149,6 +149,8 @@
   "voxy.config.compat.distantMekanismMachines.tooltip": "在原版视距外使用多级 LOD 渲染大型或特殊 Mekanism 机器（如风力发电机、数字采矿机等）。",
   "voxy.config.compat.distantMekanismMachinesDistance": "远景通用机械机器距离",
   "voxy.config.compat.distantMekanismMachinesDistance.tooltip": "Mekanism 大型机器远景的最大渲染距离（区块）。跟随 LOD 表示使用 Voxy 的 LOD 半径。",
+  "voxy.config.compat.distantMekanismRotorDistance": "风力发电机叶片旋转距离",
+  "voxy.config.compat.distantMekanismRotorDistance.tooltip": "LOD 中风力发电机叶片保持旋转的最大距离（格）。超出该距离后叶片自动停转以节省性能；关闭则全部静止显示。",
   "voxy.config.compat.distanceFollowLod": "跟随LOD",
   "voxy.config.compat.distanceChunks": "%s 区块",
   "voxy.config.compat.esSnowLod": "节气积雪 LOD",

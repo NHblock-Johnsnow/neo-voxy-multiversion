@@ -610,6 +610,16 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         ()->cfg.distantMekanismMachinesMaxChunks, v->cfg.distantMekanismMachinesMaxChunks=v,
                                         new Range(0, 192, 8))
                                         .setFormatter(VoxyConfigMenu::formatCreateDistance)
+                                        .setImpact(OptionImpact.LOW),
+                                new IntOption(
+                                        "voxy:distant_mekanism_rotor_distance",
+                                        Component.translatable("voxy.config.compat.distantMekanismRotorDistance"),
+                                        ()->cfg.distantMekanismRotorMaxBlocks, v->cfg.distantMekanismRotorMaxBlocks=v,
+                                        new Range(0, 1024, 32))
+                                        .setFormatter(v -> v == 0
+                                                ? Component.translatable("voxy.config.general.biomeBlendRadius.off")
+                                                : Component.translatable("voxy.config.unit.blocks", v))
+                                        .setEnablerInherit("voxy:distant_mekanism_machines")
                                         .setImpact(OptionImpact.LOW)
                         ).setEnablerInherit(s->mekanismInstalled),
                         new Group(Component.translatable("voxy.config.group.seasons"),

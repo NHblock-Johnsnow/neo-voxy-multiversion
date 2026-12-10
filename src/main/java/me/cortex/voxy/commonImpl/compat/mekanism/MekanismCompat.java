@@ -26,7 +26,9 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class MekanismCompat {
     public static final boolean ENABLED = ModList.get().isLoaded("mekanism")
-            || ModList.get().isLoaded("mekanismgenerators");
+            || ModList.get().isLoaded("mekanismgenerators")
+            || ModList.get().isLoaded("mekmm")
+            || ModList.get().isLoaded("evolvedmekanism");
 
     private static final ConcurrentHashMap<BlockState, Boolean> SPECIAL_STATE_CACHE = new ConcurrentHashMap<>();
     private static final ThreadLocal<long[]> ACTIVE_HOLDERS = new ThreadLocal<>();
@@ -58,7 +60,8 @@ public final class MekanismCompat {
         RenderShape shape = state.getRenderShape();
         if (shape == RenderShape.INVISIBLE) return false;
         var key = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        if (!key.getNamespace().startsWith("mekanism")) return false;
+        String ns = key.getNamespace();
+        if (!ns.startsWith("mekanism") && !ns.equals("mekmm") && !ns.equals("evolvedmekanism")) return false;
         if (isTransmitterPath(key.getPath())) return false;
         if (shape == RenderShape.ENTITYBLOCK_ANIMATED) return true;
         return !state.isSolidRender(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)
@@ -177,6 +180,9 @@ public final class MekanismCompat {
             if (level == null) return (byte) 0xF0;
             var engine = level.getLightEngine();
             int sky = Math.clamp(engine.getLayerListener(LightLayer.SKY).getLightValue(pos), 0, 15);
+            if (sky == 0) {
+                sky = Math.clamp(engine.getLayerListener(LightLayer.SKY).getLightValue(pos.above()), 0, 15);
+            }
             int block = Math.clamp(engine.getLayerListener(LightLayer.BLOCK).getLightValue(pos), 0, 15);
             return (byte) ((sky << 4) | block);
         } catch (Throwable ignored) {
