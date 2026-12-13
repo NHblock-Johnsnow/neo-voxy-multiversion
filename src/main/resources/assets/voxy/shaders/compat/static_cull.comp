@@ -1,0 +1,48 @@
+#version 460 core
+#import <voxy:util/depthutils.glsl>
+layout(local_size_x = 64) in;
+layout(location = 0) uniform mat4 mvp;
+layout(binding = 3) uniform sampler2D depthPyramid;
+
+// 前五个整数为 DrawElementsIndirectCommand，其余字段供实例平移和遮挡测试复用。
+struct Draw {
+    uvec4 args;
+    uvec4 instance;
+    vec4 lower;
+    vec4 upper;
+};
+layout(std430, binding = 0) buffer Commands { Draw draws[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= draws.length()) return;
+    vec3 lo = draws[i].lower.xyz, hi = draws[i].upper.xyz;
+    vec3 first = vec3(1.0), last = vec3(0.0);
+    for (int k = 0; k < 8; ++k) {
+        vec3 p = mix(lo, hi, notEqual(ivec3(k) & ivec3(1, 2, 4), ivec3(0)));
+        vec4 clip = mvp * vec4(p, 1.0);
+        if (clip.w <= 0.0001) return;
+        vec3 screen = NDC2SCREEN(clip.xyz / clip.w);
+        if (screen.z <= 0.0 || screen.z >= 1.0) return;
+        first = min(first, screen);
+        last = max(last, screen);
+    }
+    vec2 base = vec2(textureSize(depthPyramid, 0));
+    vec2 low = first.xy * base - 1.0;
+    vec2 high = last.xy * base + 1.0;
+    if (any(lessThan(low, vec2(0))) || any(greaterThanEqual(high, base))) return;
+    vec2 span = high - low;
+    int level = min(int(ceil(log2(max(span.x, span.y)))), textureQueryLevels(depthPyramid) - 1);
+    ivec2 a = ivec2(low) >> level;
+    ivec2 b = ivec2(high) >> level;
+    float farthest = NEAR;
+    for (int y = a.y; y <= b.y; ++y)
+        for (int x = a.x; x <= b.x; ++x)
+            farthest = REDUCTION(farthest, texelFetch(depthPyramid, ivec2(x,y), level).r);
+    // 相交、共面和深度量化误差范围内均保留。
+#ifdef USE_REVERSE_Z
+    if (farthest > last.z + 0.000001) draws[i].args.y = 0u;
+#else
+    if (farthest < first.z - 0.000001) draws[i].args.y = 0u;
+#endif
+}

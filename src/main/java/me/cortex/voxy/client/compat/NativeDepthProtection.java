@@ -44,6 +44,33 @@ public final class NativeDepthProtection {
         }
     }
 
+    /** 随远景候选集一起更新，仅保留相机在下次刷新前可能看到的近景区段。 */
+    public static final class Candidates<T> {
+        private final java.util.ArrayList<T> entries = new java.util.ArrayList<>();
+        private int distance;
+        private double x, z, reach;
+
+        public boolean needsRefresh() {
+            return distance != Minecraft.getInstance().options.getEffectiveRenderDistance();
+        }
+
+        public void reset(double x, double z, int movement) {
+            clear();
+            distance = Minecraft.getInstance().options.getEffectiveRenderDistance();
+            this.x = x;
+            this.z = z;
+            reach = distance * 16.0 + 24 + movement;
+        }
+
+        public void offer(T entry, int sx, int sz) {
+            if (Math.abs(sx * 16.0 + 8 - x) <= reach && Math.abs(sz * 16.0 + 8 - z) <= reach) entries.add(entry);
+        }
+
+        public void clear() { entries.clear(); }
+        public int size() { return entries.size(); }
+        public T get(int index) { return entries.get(index); }
+    }
+
     /** 静态模型和实体共用相机相对坐标，每批最多提交64个包围盒。 */
     public static final class Batch {
         private final float[] boxes = new float[64 * 8];

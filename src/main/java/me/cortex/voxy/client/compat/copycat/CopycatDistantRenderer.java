@@ -9,7 +9,6 @@ import me.cortex.voxy.client.compat.create.DistantLightSampler;
 import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.client.compat.create.DistantMeshBuilder;
 import me.cortex.voxy.client.compat.create.DistantShaders;
-import me.cortex.voxy.client.compat.create.DistantVisibility;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.RenderProperties;
@@ -54,6 +53,7 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
     private final Map<Long, Entry> sections = new HashMap<>();
     private final Map<Long, HashSet<Entry>> spatialBuckets = new HashMap<>();
     private final ArrayList<Entry> candidates = new ArrayList<>();
+    private final NativeDepthProtection.Candidates<Entry> nativeCandidates = new NativeDepthProtection.Candidates<>();
     private final HashSet<Entry> residentMeshes = new HashSet<>();
     private final LinkedHashSet<Entry> bakeQueue = new LinkedHashSet<>();
     private final TreeSet<Entry> retries = new TreeSet<>(Comparator.<Entry>comparingLong(e -> e.retryAfterNanos)
@@ -122,9 +122,10 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
         int cx = ((int) Math.floor(cameraX)) >> 4;
         int cy = ((int) Math.floor(cameraY)) >> 4;
         int cz = ((int) Math.floor(cameraZ)) >> 4;
-        if (!this.candidatesDirty && this.lastScanDistance == maxDistance
+        if (!this.candidatesDirty && !nativeCandidates.needsRefresh() && this.lastScanDistance == maxDistance
                 && Math.abs(cx - this.lastScanX) < 4 && Math.abs(cy - this.lastScanY) < 4
                 && Math.abs(cz - this.lastScanZ) < 4) return;
+        nativeCandidates.reset(cameraX, cameraZ, 64);
         this.candidates.clear();
         int bx = cx >> 3, bz = cz >> 3;
         int radius = (int) Math.ceil((maxDistance + PREFETCH_BLOCKS) / 128.0) + 1;
@@ -132,6 +133,7 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
             for (Entry entry : bucket) {
                 if (distanceSq(entry.key, cameraX, cameraY, cameraZ) > maxDistanceSq) continue;
                 this.candidates.add(entry);
+                nativeCandidates.offer(entry, BlockPos.getX(entry.key), BlockPos.getZ(entry.key));
                 if (!entry.baked && this.queued.add(entry)) this.bakeQueue.add(entry);
             }
         });
@@ -200,8 +202,8 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
     @Override
     public void collectNativeDepth(NativeDepthProtection.Batch batch) {
         if (!VoxyConfig.CONFIG.distantCopycats || level != Minecraft.getInstance().level) return;
-        for (int i = 0; i < candidates.size(); i++) {
-            var entry = candidates.get(i);
+        for (int i = 0; i < nativeCandidates.size(); i++) {
+            var entry = nativeCandidates.get(i);
             if (entry.hasMesh()) batch.blocks(entry.key, entry.blocks);
         }
     }
@@ -233,7 +235,6 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
         boolean bound = false;
         boolean curved = false;
         int previousSampler = org.lwjgl.opengl.GL30C.glGetIntegeri(org.lwjgl.opengl.GL33C.GL_SAMPLER_BINDING, 2);
-        var transform = new Matrix4f();
         try {
             for (Entry entry : this.candidates) {
                 DistantMesh mesh = translucent ? entry.translucentMesh : entry.opaqueMesh;
@@ -250,8 +251,7 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
                 if (dx * dx + dy * dy + dz * dz > maxDistanceSq) continue;
                 if (nearSq < handoffSq && me.cortex.voxy.client.compat.SectionHandoff.vanillaOwns(
                         BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key))) continue;
-                if (!DistantVisibility.isBoxVisible(viewport, ox - 4, oy - 4, oz - 4,
-                        ox + 20, oy + 20, oz + 20)) continue;
+                if (!mesh.prepareAt(viewport, ox, oy, oz)) continue;
                 if (!bound) {
                     DistantShaders.forCopycatPipeline(pipeline, translucent).bind();
                     DistantShaders.bindTextures();
@@ -273,13 +273,9 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
                     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                     bound = true;
                 }
-                float rx = (float) (ox - viewport.cameraX), ry = (float) (oy - viewport.cameraY), rz = (float) (oz - viewport.cameraZ);
-                DistantShaders.uploadTranslation(transform, viewport.MVP, rx, ry, rz, curved);
-                if (translucent) {
-                    if (curved) transform.set(viewport.MVP).translate(rx, ry, rz);
-                    mesh.drawTranslucent(viewport, transform);
-                } else mesh.drawAt(viewport, ox, oy, oz);
+                pipeline.staticMeshes.submit(pipeline, viewport, mesh, curved);
             }
+            pipeline.staticMeshes.flush(pipeline, viewport);
             if (bound) {
                 glBindVertexArray(0);
                 glUseProgram(0);
@@ -480,7 +476,7 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
             }
             opaqueCpu = opaque.assemble();
             translucentCpu = translucent.assemble();
-            opaqueMesh = DistantMeshBuilder.upload(opaqueCpu);
+            opaqueMesh = DistantMeshBuilder.uploadStatic(opaqueCpu);
             opaqueCpu = null;
             translucentMesh = DistantMeshBuilder.upload(translucentCpu);
             translucentCpu = null;
@@ -511,6 +507,7 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
         this.queued.clear();
         this.retries.clear();
         this.spatialBuckets.clear();
+        nativeCandidates.clear();
         this.candidates.clear();
         this.residentMeshes.clear();
         this.lastScanX = this.lastScanY = this.lastScanZ = Integer.MIN_VALUE;

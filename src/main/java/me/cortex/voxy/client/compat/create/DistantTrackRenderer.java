@@ -155,7 +155,6 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         int drawn = 0;
         long nowMs = System.currentTimeMillis();
         boolean occlusionDebug = DistantOcclusionDebug.isActive();
-        var transform = new Matrix4f();
         try {
             for (MeshUnit unit : this.units) {
                 double gdx = unit.gate.getX() + 0.5 - camX;
@@ -179,16 +178,13 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                 if (vanillaDraws) {
                     continue;
                 }
-                if (viewport != null && !DistantVisibility.isBoxVisible(viewport,
-                        unit.ox + m.minX, unit.oy + m.minY, unit.oz + m.minZ,
-                        unit.ox + m.maxX, unit.oy + m.maxY, unit.oz + m.maxZ)) {
+                if (viewport != null && !m.prepareAt(viewport, unit.ox, unit.oy, unit.oz)) {
                     continue;
                 }
-                DistantShaders.uploadTranslation(transform, viewProjection,
-                        (float) (unit.ox - camX), (float) (unit.oy - camY), (float) (unit.oz - camZ), curved);
-                unit.mesh.drawAt(viewport, unit.ox, unit.oy, unit.oz);
+                pipeline.staticMeshes.submit(pipeline, viewport, unit.mesh, curved);
                 drawn++;
             }
+            pipeline.staticMeshes.flush(pipeline, viewport);
         } finally {
             glBindVertexArray(0);
             glUseProgram(0);
@@ -594,7 +590,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                     builder.endSegment(bounds, index++);
                 }
             }
-            var mesh = builder.build();
+            var mesh = builder.buildStatic();
             if (mesh != null) {
                 BlockPos gate = new BlockPos(sx + 8, sy + 8, sz + 8);
                 replacement.add(new MeshUnit(mesh, sx, sy, sz, gate, false, bounds));
@@ -656,7 +652,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                     builder.endSegment(bounds, rails + i - 1);
                 }
             }
-            var mesh = builder.build();
+            var mesh = builder.buildStatic();
             if (mesh != null) {
                 replacement.add(new MeshUnit(mesh, anchor.getX(), anchor.getY(), anchor.getZ(), anchor, true, bounds));
             }

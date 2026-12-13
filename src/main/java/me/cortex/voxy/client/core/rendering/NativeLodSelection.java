@@ -48,27 +48,6 @@ public final class NativeLodSelection {
         this.evaluations = this.cacheHits = 0;
     }
 
-    /** 返回模型局部坐标的粗化尺寸；跨区段模型采用所覆盖区域的最细层级。 */
-    public float gridSize(Matrix4fc m, double worldX, double worldY, double worldZ,
-                          float x0, float y0, float z0, float x1, float y1, float z1) {
-        if (!this.valid) return 0;
-        if (!m.isFinite()) return 0;
-        double x = (x0 + x1) * .5, y = (y0 + y1) * .5, z = (z0 + z1) * .5;
-        double hx = (x1 - x0) * .5, hy = (y1 - y0) * .5, hz = (z1 - z0) * .5;
-        double cx = m.m00() * x + m.m10() * y + m.m20() * z + m.m30() + worldX;
-        double cy = m.m01() * x + m.m11() * y + m.m21() * z + m.m31() + worldY;
-        double cz = m.m02() * x + m.m12() * y + m.m22() * z + m.m32() + worldZ;
-        double ex = Math.abs(m.m00()) * hx + Math.abs(m.m10()) * hy + Math.abs(m.m20()) * hz;
-        double ey = Math.abs(m.m01()) * hx + Math.abs(m.m11()) * hy + Math.abs(m.m21()) * hz;
-        double ez = Math.abs(m.m02()) * hx + Math.abs(m.m12()) * hy + Math.abs(m.m22()) * hz;
-        int level = this.level(cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez);
-        if (level == 0) return 0;
-        double scale = Math.max(Math.abs(m.m00()) + Math.abs(m.m10()) + Math.abs(m.m20()),
-                Math.max(Math.abs(m.m01()) + Math.abs(m.m11()) + Math.abs(m.m21()),
-                        Math.abs(m.m02()) + Math.abs(m.m12()) + Math.abs(m.m22())));
-        return scale > 0 ? (float) ((1 << level) / scale) : 0;
-    }
-
     public int revision() {
         return this.generation;
     }

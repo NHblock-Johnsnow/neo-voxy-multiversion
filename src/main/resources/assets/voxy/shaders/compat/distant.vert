@@ -11,6 +11,10 @@ layout(location = 4) in uint aFace;
 //Tint (biome grass/foliage colour etc.), white for untinted geometry
 layout(location = 5) in vec4 aColor;
 layout(location = 6) in uint aCustomId;
+#if !defined(UNIFORM_LIGHT) && !defined(TRAIN_DEPTH_REPLAY) && !defined(TRANSLUCENT)
+#define STATIC_BATCH
+layout(location = 7) in vec3 aOrigin;
+#endif
 
 //Full transform: (pipeline MVP or vanilla proj*view) * model
 layout(location = 0) uniform mat4 uTransform;
@@ -57,7 +61,11 @@ vec3 applyWorldCurvature(vec3 relPos) {
 }
 
 void main() {
+    // 批量绘制的顶点已经按层级烘焙，负值标记独立的实例平移。
     vec3 position = aPos;
+    #ifdef STATIC_BATCH
+    if (uMeshLod.z < 0.0) position += aOrigin;
+    #endif
     if (uMeshLod.x > 0.0) position = floor(aPos / uMeshLod.x) * uMeshLod.x;
     if (uMeshLod.z > 0.0) {
         vec3 coarse = floor(aPos / uMeshLod.y) * uMeshLod.y;

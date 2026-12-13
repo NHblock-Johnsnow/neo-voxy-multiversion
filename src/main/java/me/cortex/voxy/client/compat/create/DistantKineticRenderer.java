@@ -99,7 +99,6 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         boolean renderStateActive = false;
         boolean curved = false;
         int drawn = 0;
-        var transform = new Matrix4f();
         try {
             for (var entry : sections.long2ObjectEntrySet()) {
                 var bucket = entry.getValue();
@@ -115,9 +114,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
                     continue;
                 }
                 // 链条可伸出来源区段；先按完整网格剔除，再绑定渲染状态。
-                if (viewport != null && !DistantVisibility.isBoxVisible(viewport,
-                        ox + mesh.minX, oy + mesh.minY, oz + mesh.minZ,
-                        ox + mesh.maxX, oy + mesh.maxY, oz + mesh.maxZ)) {
+                if (viewport != null && !mesh.prepareAt(viewport, ox, oy, oz)) {
                     continue;
                 }
 
@@ -139,11 +136,10 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
                     renderStateActive = true;
                 }
 
-                DistantShaders.uploadTranslation(transform, viewProjection,
-                        (float) (ox - camX), (float) (oy - camY), (float) (oz - camZ), curved);
-                mesh.drawAt(viewport, ox, oy, oz);
+                pipeline.staticMeshes.submit(pipeline, viewport, mesh, curved);
                 drawn++;
             }
+            pipeline.staticMeshes.flush(pipeline, viewport);
             if (renderStateActive) {
                 glBindVertexArray(0);
                 glUseProgram(0);

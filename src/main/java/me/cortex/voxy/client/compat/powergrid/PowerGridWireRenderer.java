@@ -6,7 +6,6 @@ import me.cortex.voxy.client.compat.create.DistantLightSampler;
 import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.client.compat.create.DistantMeshBuilder;
 import me.cortex.voxy.client.compat.create.DistantShaders;
-import me.cortex.voxy.client.compat.create.DistantVisibility;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.common.Logger;
@@ -23,7 +22,6 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
-import org.joml.Matrix4f;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -248,7 +246,6 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         boolean active = false;
         boolean curved = false;
         int drawn = 0;
-        var transform = new Matrix4f();
         try {
             for (var mapEntry : wires.entrySet()) {
                 if (live.containsKey(mapEntry.getKey())) continue;
@@ -259,9 +256,7 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
                 double dx = ox - viewport.cameraX, dy = oy - viewport.cameraY, dz = oz - viewport.cameraZ;
                 if (dx * dx + dy * dy + dz * dz > maxSq) continue;
                 var mesh = entry.mesh;
-                if (!DistantVisibility.isBoxVisible(viewport,
-                        ox + mesh.minX, oy + mesh.minY, oz + mesh.minZ,
-                        ox + mesh.maxX, oy + mesh.maxY, oz + mesh.maxZ)) continue;
+                if (!mesh.prepareAt(viewport, ox, oy, oz)) continue;
                 if (!active) {
                     DistantShaders.forPipeline(pipeline, false).bind();
                     DistantShaders.bindTextures();
@@ -272,12 +267,10 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
                     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                     active = true;
                 }
-                float wx = (float) (ox - viewport.cameraX), wy = (float) (oy - viewport.cameraY), wz = (float) (oz - viewport.cameraZ);
-                DistantShaders.uploadTranslation(transform, viewport.MVP, wx, wy, wz, curved);
-                if (curved) transform.set(viewport.MVP).translate(wx, wy, wz);
-                mesh.drawThin(viewport, transform, ox, oy, oz);
+                pipeline.staticMeshes.submit(pipeline, viewport, mesh, curved);
                 drawn++;
             }
+            pipeline.staticMeshes.flush(pipeline, viewport);
         } finally {
             if (active) {
                 glBindVertexArray(0); glUseProgram(0);

@@ -69,6 +69,8 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
     public static volatile int lastFrameCarriagesDrawn;
     private static final ArrayList<DepthDraw> DEPTH_DRAWS = new ArrayList<>();
     private static int depthDrawCount;
+    private final Matrix4f drawTransform = new Matrix4f();
+    private final Matrix4f drawModel = new Matrix4f();
     private static Viewport<?> depthViewport;
 
     private static final class DepthDraw {
@@ -116,8 +118,8 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
 
         var drawState = new DrawState(pipeline, mc.level, depthFunc, nowMs, viewProjection, viewport);
         int drawn = 0;
-        var transform = new Matrix4f();
-        var model = new Matrix4f();
+        var transform = drawTransform;
+        var model = drawModel;
 
         try {
             for (var trainEntry : DistantTrainManager.trains().entrySet()) {
@@ -172,12 +174,12 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
                             .translate(-0.5f, -0.5f, -0.5f);
                     drawState.beginCarriage(track, px, py, pz);
                     // 车体与转向架各用实际变换剔除，车体不可见时仍可能看见独立转向架。
-                    if (viewport == null || DistantVisibility.isTransformedBoxVisible(viewport, model,
-                            camX, camY, camZ, cm.minX, cm.minY, cm.minZ, cm.maxX, cm.maxY, cm.maxZ)) {
+                    int level = cm.modelLevel(viewport, model, camX, camY, camZ);
+                    if (level >= 0) {
                         drawState.prepare();
                         DistantShaders.uploadModel(transform, viewProjection, model, drawState.curved);
                         DistantShaders.uploadFaceRotation(-yaw + entry.initialYaw());
-                        cm.drawModel(viewport, model, camX, camY, camZ);
+                        cm.draw(level, 0);
                         recordDepthDraw(cm, model);
                         drawn++;
                     }
@@ -244,14 +246,12 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
             if (c.upsideDown()) {
                 model.rotateZ((float) java.lang.Math.PI);
             }
-            if (viewport != null && !DistantVisibility.isTransformedBoxVisible(viewport, model,
-                    camX, camY, camZ, mesh.minX, mesh.minY, mesh.minZ, mesh.maxX, mesh.maxY, mesh.maxZ)) {
-                continue;
-            }
+            int level = mesh.modelLevel(viewport, model, camX, camY, camZ);
+            if (level < 0) continue;
             drawState.prepare();
             DistantShaders.uploadModel(transform, viewProjection, model, drawState.curved);
             DistantShaders.uploadFaceRotation(yaw);
-            mesh.drawModel(viewport, model, camX, camY, camZ);
+            mesh.draw(level, 0);
             recordDepthDraw(mesh, model);
         }
     }

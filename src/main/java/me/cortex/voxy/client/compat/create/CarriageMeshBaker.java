@@ -5,7 +5,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.HashMap;
@@ -70,11 +69,9 @@ public final class CarriageMeshBaker {
 
     public static final class BakedCarriage {
         public final DistantMesh mesh;
-        public final AABB localBounds;
 
-        BakedCarriage(DistantMesh mesh, AABB localBounds) {
+        BakedCarriage(DistantMesh mesh) {
             this.mesh = mesh;
-            this.localBounds = localBounds;
         }
 
         public void close() {
@@ -96,13 +93,8 @@ public final class CarriageMeshBaker {
             return null;
         }
         Map<BlockPos, BlockState> grid = new HashMap<>(blocks.size() * 2);
-        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
         for (var block : blocks) {
             grid.put(new BlockPos(block.x(), block.y(), block.z()), block.state());
-            minX = Math.min(minX, block.x()); maxX = Math.max(maxX, block.x());
-            minY = Math.min(minY, block.y()); maxY = Math.max(maxY, block.y());
-            minZ = Math.min(minZ, block.z()); maxZ = Math.max(maxZ, block.z());
         }
 
         var dispatcher = Minecraft.getInstance().getBlockRenderer();
@@ -175,6 +167,6 @@ public final class CarriageMeshBaker {
             me.cortex.voxy.common.Logger.error("Distant carriage bake produced no geometry from " + blocks.size() + " blocks");
             return null;
         }
-        return new BakedCarriage(mesh, new AABB(minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1));
+        return new BakedCarriage(mesh);
     }
 }

@@ -103,18 +103,23 @@ public final class DistantMeshLod {
     public static boolean isSubpixel(Matrix4fc m, float x0, float y0, float z0, float x1, float y1, float z1,
                                      int width, int height, double pixels, double nearDetail) {
         if (width <= 0 || height <= 0) return false;
+        if (!(pixels > 0)) return false;
+        double limitX = pixels * 2 / width, limitY = pixels * 2 / height;
         double minX = Double.POSITIVE_INFINITY, minY = minX;
         double maxX = Double.NEGATIVE_INFINITY, maxY = maxX;
         for (int i = 0; i < 8; i++) {
-            double x = (i & 1) == 0 ? x0 : x1, y = (i & 2) == 0 ? y0 : y1, z = (i & 4) == 0 ? z0 : z1;
+            // 先测对角点，大多数可见网格两次投影即可确定保留。
+            int corner = (i >>> 1) ^ (-(i & 1) & 7);
+            double x = (corner & 1) == 0 ? x0 : x1, y = (corner & 2) == 0 ? y0 : y1, z = (corner & 4) == 0 ? z0 : z1;
             double w = m.m03() * x + m.m13() * y + m.m23() * z + m.m33();
             if (!(w > Math.max(1.0e-4, nearDetail))) return false;
             double nx = (m.m00() * x + m.m10() * y + m.m20() * z + m.m30()) / w;
             double ny = (m.m01() * x + m.m11() * y + m.m21() * z + m.m31()) / w;
             minX = Math.min(minX, nx); maxX = Math.max(maxX, nx);
             minY = Math.min(minY, ny); maxY = Math.max(maxY, ny);
+            if (maxX - minX >= limitX || maxY - minY >= limitY) return false;
         }
-        return (maxX - minX) * width * 0.5 < pixels && (maxY - minY) * height * 0.5 < pixels;
+        return maxX - minX < limitX && maxY - minY < limitY;
     }
 
 }

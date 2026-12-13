@@ -1008,7 +1008,7 @@ public final class KineticSnapshots {
                     }
                 }
             }
-            DistantMesh replacement = builder.build();
+            DistantMesh replacement = builder.buildStatic();
             DistantMesh previous = bucket.mesh;
             bucket.mesh = replacement;
             gpuBytesDirty = true;

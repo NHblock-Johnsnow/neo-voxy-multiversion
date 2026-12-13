@@ -344,11 +344,23 @@ public final class DistantMeshBuilder {
 
     //Render thread only. Consumes the CpuMesh, freeing it whether or not the upload succeeds.
     public static DistantMesh upload(CpuMesh cpu) {
+        return upload(cpu, false);
+    }
+
+    public static DistantMesh uploadStatic(CpuMesh cpu) {
+        return upload(cpu, true);
+    }
+
+    public DistantMesh buildStatic() {
+        return uploadStatic(assemble());
+    }
+
+    private static DistantMesh upload(CpuMesh cpu, boolean shared) {
         if (cpu == null) {
             return null;
         }
         try {
-            var mesh = new DistantMesh(cpu.buffer, cpu.quadCount, cpu.lod);
+            var mesh = new DistantMesh(cpu.buffer, cpu.quadCount, cpu.lod, shared);
             mesh.minX = cpu.minX; mesh.minY = cpu.minY; mesh.minZ = cpu.minZ;
             mesh.maxX = cpu.maxX; mesh.maxY = cpu.maxY; mesh.maxZ = cpu.maxZ;
             return mesh;

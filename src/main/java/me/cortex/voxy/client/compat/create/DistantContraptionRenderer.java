@@ -152,10 +152,9 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
                         && !DistantContraptionManager.hasFreshRemotePose(snap, nowNanos)) {
                     continue;
                 }
-                if (viewport != null && !DistantVisibility.isTransformedBoxVisible(
-                        viewport, snap.local(), snap.x(), snap.y(), snap.z(), snap.mesh().localBounds)) {
-                    continue;
-                }
+                var mesh = snap.mesh().mesh;
+                int level = mesh.modelLevel(viewport, snap.local(), snap.x(), snap.y(), snap.z());
+                if (level < 0) continue;
 
                 if (!renderStateActive) {
                     DistantShaders.forPipeline(pipeline, true).bind();
@@ -178,7 +177,7 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
                 glUniform2f(4,
                         (DistantLightSampler.block(light) * 16 + 8) / 256.0f,
                         (DistantLightSampler.sky(light) * 16 + 8) / 256.0f);
-                snap.mesh().mesh.drawModel(viewport, snap.local(), snap.x(), snap.y(), snap.z());
+                mesh.draw(level, 0);
                 drawn++;
             }
             if (renderStateActive) {

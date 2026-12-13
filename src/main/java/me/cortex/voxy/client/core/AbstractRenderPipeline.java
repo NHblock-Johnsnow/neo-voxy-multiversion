@@ -11,6 +11,7 @@ import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.LodViewState;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
+import me.cortex.voxy.client.compat.create.StaticMeshBatch;
 import me.cortex.voxy.client.core.rendering.hierachical.NodeCleaner;
 import me.cortex.voxy.client.core.rendering.post.FullscreenBlit;
 import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRenderer;
@@ -52,6 +53,7 @@ import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 /** LOD 渲染管线的公共生命周期、深度交接和区段遍历实现。 */
 public abstract class AbstractRenderPipeline extends TrackedObject {
     public final RenderProperties properties;
+    public final StaticMeshBatch staticMeshes = new StaticMeshBatch();
     private final BooleanSupplier frexStillHasWork;
 
     private final AsyncNodeManager nodeManager;
@@ -126,6 +128,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     }
 
     public void runPipeline(Viewport<?> viewport, int sourceFrameBuffer, int srcWidth, int srcHeight) {
+        staticMeshes.beginFrame();
         int depthTexture = this.setup(viewport, sourceFrameBuffer, srcWidth, srcHeight);
 
         var rs = ((AbstractSectionRenderer)this.sectionRenderer);
@@ -358,6 +361,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
                     //Compute the mip chain
                     GPUTiming.INSTANCE.marker("HZ");
                     viewport.hiZBuffer.buildMipChain(depthBuffer, viewport.width, viewport.height);
+                    staticMeshes.depthBuilt();
                     mipChainBuilt = true;
                 }
                 GPUTiming.INSTANCE.marker("TV");
@@ -386,6 +390,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     }
 
     private void releaseBaseResources(ExceptionCleanup cleanup) {
+        cleanup.run(staticMeshes::free);
         if (this.sectionRenderer != null) cleanup.run(this.sectionRenderer::free);
         if (this.sentinelRestore != null) cleanup.run(this.sentinelRestore::delete);
         if (this.depthStencilSetup != null) cleanup.run(this.depthStencilSetup::delete);
@@ -396,6 +401,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     public void addDebug(List<String> debug) {
         this.sectionRenderer.addDebug(debug);
         this.traversal.addDebug(debug);
+        debug.add(staticMeshes.debug());
         RenderStatistics.addDebug(debug);
         debug.add("cmdHold: " + VoxyConfig.CONFIG.experimentalCmdListHold + " held " + this.heldFrameCount
                 + " built " + this.builtFrameCount + " run " + this.consecutiveHolds);

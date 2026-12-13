@@ -9,7 +9,6 @@ import me.cortex.voxy.client.compat.create.DistantLightSampler;
 import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.client.compat.create.DistantMeshBuilder;
 import me.cortex.voxy.client.compat.create.DistantShaders;
-import me.cortex.voxy.client.compat.create.DistantVisibility;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.common.Logger;
@@ -23,7 +22,6 @@ import net.minecraft.core.BlockPos;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
-import org.joml.Matrix4f;
 
 import java.util.LinkedHashSet;
 import java.util.TreeSet;
@@ -61,6 +59,7 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
     private final Map<Long, Entry> sections = new HashMap<>();
     private final Map<Long, HashSet<Entry>> spatialBuckets = new HashMap<>();
     private final ArrayList<Entry> candidates = new ArrayList<>();
+    private final NativeDepthProtection.Candidates<Entry> nativeCandidates = new NativeDepthProtection.Candidates<>();
     private final HashSet<Entry> residentMeshes = new HashSet<>();
     private boolean candidatesDirty = true;
     private final LinkedHashSet<Long> bakeQueue = new LinkedHashSet<>();
@@ -174,8 +173,8 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
     @Override
     public void collectNativeDepth(NativeDepthProtection.Batch batch) {
         if (!VoxyConfig.CONFIG.distantDomum || level != Minecraft.getInstance().level) return;
-        for (int i = 0; i < candidates.size(); i++) {
-            var entry = candidates.get(i);
+        for (int i = 0; i < nativeCandidates.size(); i++) {
+            var entry = nativeCandidates.get(i);
             if (entry.mesh != null) batch.blocks(entry.key, entry.blocks);
         }
     }
@@ -194,7 +193,6 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
         double maxDistanceSq = maxDistance * maxDistance;
         boolean bound = false;
         boolean curved = false;
-        var transform = new Matrix4f();
         try {
             for (Entry entry : this.candidates) {
                 if (entry.mesh == null) continue;
@@ -211,8 +209,7 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
                 if (dx * dx + dy * dy + dz * dz > maxDistanceSq) continue;
                 if (nearSq < handoffSq && SectionHandoff.vanillaOwns(
                         BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key))) continue;
-                if (!DistantVisibility.isBoxVisible(viewport, ox - 4, oy - 4, oz - 4,
-                        ox + 20, oy + 20, oz + 20)) continue;
+                if (!entry.mesh.prepareAt(viewport, ox, oy, oz)) continue;
                 if (!bound) {
                     DistantShaders.forPipeline(pipeline, false).bind();
                     DistantShaders.bindTextures();
@@ -226,11 +223,9 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
                     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                     bound = true;
                 }
-                DistantShaders.uploadTranslation(transform, viewport.MVP,
-                        (float) (ox - viewport.cameraX), (float) (oy - viewport.cameraY),
-                        (float) (oz - viewport.cameraZ), curved);
-                entry.mesh.drawAt(viewport, ox, oy, oz);
+                pipeline.staticMeshes.submit(pipeline, viewport, entry.mesh, curved);
             }
+            pipeline.staticMeshes.flush(pipeline, viewport);
             if (bound) {
                 glBindVertexArray(0);
                 glUseProgram(0);
@@ -394,7 +389,7 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
                             tint, plan.modelData());
                 }
             }
-            return builder.build();
+            return builder.buildStatic();
         } catch (RuntimeException | Error t) {
             builder.discard();
             throw t;
@@ -405,9 +400,10 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
         int cx = ((int) Math.floor(cameraX)) >> 4;
         int cy = ((int) Math.floor(cameraY)) >> 4;
         int cz = ((int) Math.floor(cameraZ)) >> 4;
-        if (!this.candidatesDirty && this.lastScanRange == maxDistance
+        if (!this.candidatesDirty && !nativeCandidates.needsRefresh() && this.lastScanRange == maxDistance
                 && Math.abs(cx - this.lastScanX) < 4 && Math.abs(cy - this.lastScanY) < 4
                 && Math.abs(cz - this.lastScanZ) < 4) return;
+        nativeCandidates.reset(cameraX, cameraZ, 64);
         this.candidates.clear();
         double prepareDistance = maxDistance + PREFETCH_BLOCKS;
         double prepareSq = prepareDistance * prepareDistance;
@@ -417,6 +413,7 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
             for (Entry entry : bucket) {
                 if (distanceSq(entry.key, cameraX, cameraY, cameraZ) > prepareSq) continue;
                 this.candidates.add(entry);
+                nativeCandidates.offer(entry, BlockPos.getX(entry.key), BlockPos.getZ(entry.key));
                 if (entry.needsBake && this.queued.add(entry.key)) this.bakeQueue.add(entry.key);
             }
         });
@@ -452,6 +449,7 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
         for (Entry entry : this.sections.values()) if (entry.mesh != null) entry.mesh.free();
         this.sections.clear();
         this.spatialBuckets.clear();
+        nativeCandidates.clear();
         this.candidates.clear();
         this.residentMeshes.clear();
         this.candidatesDirty = true;

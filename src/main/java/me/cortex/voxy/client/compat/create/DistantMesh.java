@@ -32,6 +32,8 @@ public final class DistantMesh {
     private static int sharedIndexBuffer;
     private static int sharedIndexQuadCapacity;
 
+    final StaticMeshPage page;
+    private final int baseVertex;
     private final int vao;
     private final int vbo;
     private final int quadCount;
@@ -73,63 +75,69 @@ public final class DistantMesh {
     //Mesh-local extent, so a draw can frustum-test without the caller having to know what went in
     public float minX, minY, minZ, maxX, maxY, maxZ;
 
-    DistantMesh(ByteBuffer vertexData, int quadCount, DistantMeshLod lod) {
+    DistantMesh(ByteBuffer vertexData, int quadCount, DistantMeshLod lod, boolean shared) {
         this.quadCount = quadCount;
         this.grids = lod.grids;
         this.lodBytes = lod.byteSize();
         this.lodCounts = new int[lod.grids.length];
         this.lodOffsets = new long[lod.grids.length];
-        this.lodBuffer = this.lodBytes == 0 || lod.vertices != null ? 0 : glCreateBuffers();
-        this.coarseVbo = lod.vertices == null ? 0 : glCreateBuffers();
-        if (this.lodBytes != 0) {
-            int buffer = this.coarseVbo != 0 ? this.coarseVbo : this.lodBuffer;
-            glNamedBufferData(buffer, this.lodBytes, GL_STATIC_DRAW);
-            long offset = 0;
-            for (int i = 0; i < lod.grids.length; i++) {
-                int[] data = lod.vertices == null ? lod.indices[i] : lod.vertices[i];
-                this.lodCounts[i] = lod.indexCount(i);
-                this.lodOffsets[i] = offset;
-                glNamedBufferSubData(buffer, offset, data);
-                offset += data.length * 4L;
-            }
-        }
         ensureIndexCapacity(quadCount);
+        // 自定义索引层仍使用独立缓冲，避免复制和重排索引。
+        boolean indexed = lodBytes != 0 && lod.vertices == null;
+        page = shared && !indexed ? StaticMeshPage.allocate(quadCount * 4 + (int) (lodBytes / STRIDE)) : null;
+        baseVertex = page == null ? 0 : page.offset;
+        vbo = page == null ? glCreateBuffers() : page.buffer;
+        if (page == null) glNamedBufferData(vbo, vertexData, GL_STATIC_DRAW);
+        else glNamedBufferSubData(vbo, (long) baseVertex * STRIDE, vertexData);
+        vao = page == null ? createVao(vbo) : page.vao;
+        boundElementBuffer = sharedIndexBuffer;
+        lodBuffer = indexed ? glCreateBuffers() : 0;
+        coarseVbo = page == null && lod.vertices != null && lodBytes != 0 ? glCreateBuffers() : 0;
+        if (lodBytes == 0) return;
+        int buffer = page != null ? vbo : indexed ? lodBuffer : coarseVbo;
+        long offset = page == null ? 0 : (long) (baseVertex + quadCount * 4) * STRIDE;
+        if (page == null) glNamedBufferData(buffer, lodBytes, GL_STATIC_DRAW);
+        for (int i = 0; i < lod.grids.length; i++) {
+            int[] data = indexed ? lod.indices[i] : lod.vertices[i];
+            lodCounts[i] = lod.indexCount(i);
+            lodOffsets[i] = offset;
+            glNamedBufferSubData(buffer, offset, data);
+            offset += data.length * 4L;
+        }
+    }
 
-        this.vbo = glCreateBuffers();
-        glNamedBufferData(this.vbo, vertexData, GL_STATIC_DRAW);
+    static int createVao(int buffer) {
+        int vao = glCreateVertexArrays();
+        glVertexArrayVertexBuffer(vao, 0, buffer, 0, STRIDE);
+        glVertexArrayElementBuffer(vao, sharedIndexBuffer);
+        glEnableVertexArrayAttrib(vao, 0);
+        glVertexArrayAttribFormat(vao, 0, 3, GL_FLOAT, false, 0);
+        glVertexArrayAttribBinding(vao, 0, 0);
 
-        this.vao = glCreateVertexArrays();
-        glVertexArrayVertexBuffer(this.vao, 0, this.vbo, 0, STRIDE);
-        glVertexArrayElementBuffer(this.vao, sharedIndexBuffer);
-        this.boundElementBuffer = sharedIndexBuffer;
+        glEnableVertexArrayAttrib(vao, 1);
+        glVertexArrayAttribFormat(vao, 1, 2, GL_FLOAT, false, 12);
+        glVertexArrayAttribBinding(vao, 1, 0);
 
-        glEnableVertexArrayAttrib(this.vao, 0);
-        glVertexArrayAttribFormat(this.vao, 0, 3, GL_FLOAT, false, 0);
-        glVertexArrayAttribBinding(this.vao, 0, 0);
+        glEnableVertexArrayAttrib(vao, 2);
+        glVertexArrayAttribFormat(vao, 2, 2, GL_UNSIGNED_BYTE, true, 20);
+        glVertexArrayAttribBinding(vao, 2, 0);
 
-        glEnableVertexArrayAttrib(this.vao, 1);
-        glVertexArrayAttribFormat(this.vao, 1, 2, GL_FLOAT, false, 12);
-        glVertexArrayAttribBinding(this.vao, 1, 0);
+        glEnableVertexArrayAttrib(vao, 3);
+        glVertexArrayAttribFormat(vao, 3, 1, GL_UNSIGNED_BYTE, true, 22);
+        glVertexArrayAttribBinding(vao, 3, 0);
 
-        glEnableVertexArrayAttrib(this.vao, 2);
-        glVertexArrayAttribFormat(this.vao, 2, 2, GL_UNSIGNED_BYTE, true, 20);
-        glVertexArrayAttribBinding(this.vao, 2, 0);
+        glEnableVertexArrayAttrib(vao, 4);
+        glVertexArrayAttribIFormat(vao, 4, 1, GL_UNSIGNED_BYTE, 23);
+        glVertexArrayAttribBinding(vao, 4, 0);
 
-        glEnableVertexArrayAttrib(this.vao, 3);
-        glVertexArrayAttribFormat(this.vao, 3, 1, GL_UNSIGNED_BYTE, true, 22);
-        glVertexArrayAttribBinding(this.vao, 3, 0);
+        glEnableVertexArrayAttrib(vao, 5);
+        glVertexArrayAttribFormat(vao, 5, 4, GL_UNSIGNED_BYTE, true, 24);
+        glVertexArrayAttribBinding(vao, 5, 0);
 
-        glEnableVertexArrayAttrib(this.vao, 4);
-        glVertexArrayAttribIFormat(this.vao, 4, 1, GL_UNSIGNED_BYTE, 23);
-        glVertexArrayAttribBinding(this.vao, 4, 0);
-
-        glEnableVertexArrayAttrib(this.vao, 5);
-        glVertexArrayAttribFormat(this.vao, 5, 4, GL_UNSIGNED_BYTE, true, 24);
-        glVertexArrayAttribBinding(this.vao, 5, 0);
-
-        glEnableVertexArrayAttrib(this.vao, 6);
-        glVertexArrayAttribIFormat(this.vao, 6, 1, GL_UNSIGNED_INT, 28);
-        glVertexArrayAttribBinding(this.vao, 6, 0);
+        glEnableVertexArrayAttrib(vao, 6);
+        glVertexArrayAttribIFormat(vao, 6, 1, GL_UNSIGNED_INT, 28);
+        glVertexArrayAttribBinding(vao, 6, 0);
+        return vao;
     }
 
     //Grows the shared quad->triangles index buffer (0,1,2, 2,3,0 per quad)
@@ -159,32 +167,96 @@ public final class DistantMesh {
         this.draw(0, 0);
     }
 
-    public void drawAt(Viewport<?> viewport, double x, double y, double z) {
-        this.drawAt(viewport.lodSelection, x, y, z);
-    }
-
-    void drawAt(NativeLodSelection selection, double x, double y, double z) {
-        if (this.grids.length == 0) { this.draw(); return; }
-        if (this.cachedSelection != selection || this.cachedRevision != selection.revision()
-                || this.cachedX != x || this.cachedY != y || this.cachedZ != z) {
-            int terrainLevel = selection.level(x + this.minX, y + this.minY, z + this.minZ,
-                    x + this.maxX, y + this.maxY, z + this.maxZ);
-            this.cachedLevel = this.selectLevel(terrainLevel == 0 ? 0 : 1 << terrainLevel);
-            this.cachedSelection = selection;
-            this.cachedRevision = selection.revision();
-            this.cachedX = x; this.cachedY = y; this.cachedZ = z;
+    // 静态网格仅在视图、位置和投影参数完全一致时复用结果。
+    public boolean prepareAt(Viewport<?> viewport, double x, double y, double z) {
+        var selection = viewport.lodSelection;
+        boolean flat = me.cortex.voxy.client.config.VoxyConfig.CONFIG.earthCurveRatio < 50;
+        if (flat && cachedSelection == selection && cachedRevision == selection.revision()
+                && cachedX == x && cachedY == y && cachedZ == z) return cachedLevel >= 0;
+        cachedSelection = flat ? selection : null;
+        cachedRevision = selection.revision();
+        cachedX = x;
+        cachedY = y;
+        cachedZ = z;
+        float dx = (float) (x - viewport.cameraX);
+        float dy = (float) (y - viewport.cameraY);
+        float dz = (float) (z - viewport.cameraZ);
+        if (!DistantVisibility.testBox(viewport, dx + minX, dy + minY, dz + minZ,
+                dx + maxX, dy + maxY, dz + maxZ)) {
+            cachedLevel = -1;
+            return false;
         }
-        this.draw(this.cachedLevel, 0);
+        cachedLevel = levelAt(selection, x, y, z);
+        return true;
     }
 
-    public void drawModel(Viewport<?> viewport, Matrix4fc model, double x, double y, double z) {
-        this.drawModel(viewport.lodSelection, model, x, y, z);
+    private int levelAt(NativeLodSelection selection, double x, double y, double z) {
+        if (grids.length == 0) return 0;
+        int level = selection.level(x + minX, y + minY, z + minZ, x + maxX, y + maxY, z + maxZ);
+        return selectLevel(level == 0 ? 0 : 1 << level);
     }
 
-    void drawModel(NativeLodSelection selection, Matrix4fc model, double x, double y, double z) {
-        float grid = this.grids.length == 0 ? 0 : selection.gridSize(model, x, y, z,
-                this.minX, this.minY, this.minZ, this.maxX, this.maxY, this.maxZ);
-        this.draw(this.selectLevel(grid), 0);
+    private int vertexOffset() {
+        return cachedLevel == 0 ? baseVertex : (int) (lodOffsets[cachedLevel - 1] / STRIDE);
+    }
+
+    int preparedIndices() {
+        return cachedLevel == 0 ? quadCount * 6 : lodCounts[cachedLevel - 1];
+    }
+
+    private int recordDraw(int level) {
+        int count = level == 0 ? quadCount * 6 : lodCounts[level - 1];
+        fullDetailTriangles += quadCount * 2L;
+        submittedTriangles += count / 3;
+        if (level == 0) detailedDraws++; else coarseDraws++;
+        return count;
+    }
+
+    void writeCommand(ByteBuffer out, int index, Viewport<?> view, boolean useDepth) {
+        float x = (float) (cachedX - view.cameraX);
+        float y = (float) (cachedY - view.cameraY);
+        float z = (float) (cachedZ - view.cameraZ);
+        out.putInt(recordDraw(cachedLevel)).putInt(1).putInt(0).putInt(vertexOffset()).putInt(index);
+        out.putFloat(x).putFloat(y).putFloat(z);
+        if (!useDepth) return;
+        out.putFloat(minX + x).putFloat(minY + y).putFloat(minZ + z).putInt(0);
+        out.putFloat(maxX + x).putFloat(maxY + y).putFloat(maxZ + z).putInt(0);
+    }
+
+    void drawPrepared(Viewport<?> view, org.joml.Matrix4f transform, boolean curved) {
+        DistantShaders.uploadTranslation(transform, view.MVP, (float) (cachedX - view.cameraX),
+                (float) (cachedY - view.cameraY), (float) (cachedZ - view.cameraZ), curved);
+        if (page == null) {
+            draw(cachedLevel, 0);
+            return;
+        }
+        glUniform3f(6, 0, 0, 0);
+        glBindVertexArray(vao);
+        org.lwjgl.opengl.GL32C.glDrawElementsBaseVertex(GL_TRIANGLES, recordDraw(cachedLevel),
+                GL_UNSIGNED_INT, 0L, vertexOffset());
+    }
+
+    // 动态模型每次按当前姿态计算一次包围盒，剔除和层级选择共用。
+    int modelLevel(Viewport<?> view, Matrix4fc m, double worldX, double worldY, double worldZ) {
+        double x = ((double) minX + maxX) * .5, y = ((double) minY + maxY) * .5, z = ((double) minZ + maxZ) * .5;
+        double hx = ((double) maxX - minX) * .5, hy = ((double) maxY - minY) * .5, hz = ((double) maxZ - minZ) * .5;
+        double cx = m.m00() * x + m.m10() * y + m.m20() * z + m.m30() + worldX;
+        double cy = m.m01() * x + m.m11() * y + m.m21() * z + m.m31() + worldY;
+        double cz = m.m02() * x + m.m12() * y + m.m22() * z + m.m32() + worldZ;
+        double ex = Math.abs(m.m00()) * hx + Math.abs(m.m10()) * hy + Math.abs(m.m20()) * hz;
+        double ey = Math.abs(m.m01()) * hx + Math.abs(m.m11()) * hy + Math.abs(m.m21()) * hz;
+        double ez = Math.abs(m.m02()) * hx + Math.abs(m.m12()) * hy + Math.abs(m.m22()) * hz;
+        double dx = cx - view.cameraX, dy = cy - view.cameraY, dz = cz - view.cameraZ;
+        if (!DistantVisibility.testBox(view,
+                Math.nextDown((float) (dx - ex)), Math.nextDown((float) (dy - ey)), Math.nextDown((float) (dz - ez)),
+                Math.nextUp((float) (dx + ex)), Math.nextUp((float) (dy + ey)), Math.nextUp((float) (dz + ez)))) return -1;
+        if (grids.length == 0) return 0;
+        int level = view.lodSelection.level(cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez);
+        if (level == 0) return 0;
+        double scale = Math.max(Math.abs(m.m00()) + Math.abs(m.m10()) + Math.abs(m.m20()),
+                Math.max(Math.abs(m.m01()) + Math.abs(m.m11()) + Math.abs(m.m21()),
+                        Math.abs(m.m02()) + Math.abs(m.m12()) + Math.abs(m.m22())));
+        return scale > 0 ? selectLevel((float) ((1 << level) / scale)) : 0;
     }
 
     private int selectLevel(float grid) {
@@ -204,7 +276,7 @@ public final class DistantMesh {
     }
 
     public void drawThin(Viewport<?> viewport, Matrix4fc transform, double x, double y, double z) {
-        if (!this.skipSubpixel(viewport.lodSelection, transform, viewport.width, viewport.height)) this.drawAt(viewport, x, y, z);
+        if (!skipSubpixel(viewport.lodSelection, transform, viewport.width, viewport.height)) draw(levelAt(viewport.lodSelection, x, y, z), 0);
     }
 
     private boolean skipSubpixel(NativeLodSelection selection, Matrix4fc transform, int width, int height) {
@@ -236,15 +308,16 @@ public final class DistantMesh {
             glVertexArrayElementBuffer(this.vao, elementBuffer);
             this.boundElementBuffer = elementBuffer;
         }
-        int count = level == 0 ? this.quadCount * 6 : this.lodCounts[level - 1];
-        fullDetailTriangles += this.quadCount * 2L;
-        submittedTriangles += count / 3;
-        if (level == 0) detailedDraws++; else coarseDraws++;
+        int count = recordDraw(level);
         glBindVertexArray(this.vao);
         glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, level == 0 || this.coarseVbo != 0 ? 0 : this.lodOffsets[level - 1]);
     }
 
     public void free() {
+        if (page != null) {
+            page.release(baseVertex);
+            return;
+        }
         glDeleteVertexArrays(this.vao);
         glDeleteBuffers(this.vbo);
         if (this.lodBuffer != 0) glDeleteBuffers(this.lodBuffer);

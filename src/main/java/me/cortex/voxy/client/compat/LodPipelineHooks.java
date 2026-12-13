@@ -140,6 +140,7 @@ public final class LodPipelineHooks {
                     renderer.render(pipeline, viewport, depthFunc);
                     VoxyProfile.end("render/" + renderer.getClass().getSimpleName(), start);
                 } catch (Throwable error) {
+                    pipeline.staticMeshes.discard();
                     logRendererFailure("LOD pipeline render hook failed (logged once)", error);
                 }
             }
