@@ -55,6 +55,7 @@ public final class DistantTrainManager {
         private DistantMesh[] bogeyMeshes;
         private boolean[] bogeyResolved;
         private int bogeyGeneration;
+        private boolean sourceCurrent = true;
 
         public ShapeEntry(CarriageMeshBaker.BakedCarriage mesh, float initialYaw, List<ShapeBogey> bogeys) {
             this.mesh = mesh;
@@ -126,6 +127,16 @@ public final class DistantTrainManager {
     public static void handleShape(CarriageShapePayload payload) {
         if (!me.cortex.voxy.client.ServerCapabilities.trains()) return;
         shapesReceived++;
+        queueShape(payload);
+    }
+
+    private static void queueShape(CarriageShapePayload payload) {
+        var current = SHAPES.get(payload.shapeId());
+        if (current != null && current.sourceCurrent) {
+            // 仅复用成功发布的模型，替换失败后允许同一数据重试。
+            if (payload.equals(SHAPE_SOURCES.get(payload.shapeId()))) return;
+            current.sourceCurrent = false;
+        }
         SHAPE_SOURCES.put(payload.shapeId(), payload);
         REBUILD_REQUESTED.add(payload.shapeId());
         // 同车厢只保留最新待处理源，首包与资源重建共用每 tick 预算。

@@ -51,6 +51,12 @@ public class FullscreenBlit {
         glBindVertexArray(0);
     }
 
+    public static void drawInstances(int count) {
+        glBindVertexArray(EMPTY_VAO);
+        org.lwjgl.opengl.GL31C.glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+        glBindVertexArray(0);
+    }
+
     public void delete() {
         this.shader.free();
     }

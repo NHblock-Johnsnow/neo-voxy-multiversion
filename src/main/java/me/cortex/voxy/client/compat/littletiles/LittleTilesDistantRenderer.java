@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.compat.littletiles;
 
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.AuxiliaryTableLoader;
 import me.cortex.voxy.client.compat.NearbyBuckets;
 import me.cortex.voxy.client.compat.create.DistantMesh;
@@ -224,6 +225,16 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     }
 
     // ---- 绘制 ----------------------------------------------------------
+
+    @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantLittleTiles || level != Minecraft.getInstance().level) return;
+        for (int i = 0; i < candidates.size(); i++) {
+            var entry = candidates.get(i);
+            var s = entry.snapshot;
+            if (batch.section(s.sx(), s.sy(), s.sz())) batch.holders(s.holders());
+        }
+    }
 
     @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {

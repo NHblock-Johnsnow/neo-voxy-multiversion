@@ -21,7 +21,7 @@ import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import org.jetbrains.annotations.NotNull;
 
-import java.util.concurrent.ConcurrentLinkedDeque;
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 
 /** 将 Minecraft 区段快照排队转换为 Voxy 的体素区段。 */
 public class VoxelIngestService {
@@ -40,7 +40,9 @@ public class VoxelIngestService {
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.SectionSnapshot ae2Cables,
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.SectionSnapshot mekanismMachines) {
     }
-    private final ConcurrentLinkedDeque<IngestSection> ingestQueue = new ConcurrentLinkedDeque<>();
+    // 同坐标的不同世界、区块实例和无区块请求分别排队。
+    private record IngestKey(WorldEngine world, LevelChunk chunk, int x, int y, int z) {}
+    private final Object2ObjectLinkedOpenHashMap<IngestKey, IngestSection> ingestQueue = new Object2ObjectLinkedOpenHashMap<>();
     private boolean accepting = true;
 
     public VoxelIngestService(ServiceManager pool) {
@@ -50,7 +52,10 @@ public class VoxelIngestService {
     // ---- 后台任务 ------------------------------------------------------
 
     private void processJob() {
-        var task = this.ingestQueue.pop();
+        IngestSection task;
+        synchronized (this) {
+            task = this.ingestQueue.removeFirst();
+        }
 
         var section = task.section;
         long tIngest = me.cortex.voxy.commonImpl.VoxyProfile.begin();
@@ -153,13 +158,6 @@ public class VoxelIngestService {
 
         engine.markActive();
 
-        // Snapshot and group once on the caller thread. Each section job receives only its Domum
-        // entities, avoiding repeated traversal of the live block-entity map on ingest workers.
-        var domumBlockEntities = DomumOrnamentumCompat.captureBlockEntitiesBySection(chunk);
-        var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
-        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
-        var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk);
-
         var lightingProvider = chunk.getLevel().getLightEngine();
         boolean gotLighting = false;
 
@@ -173,9 +171,18 @@ public class VoxelIngestService {
             if (lightingProvider.getDebugSectionType(LightLayer.SKY, pos) != LayerLightSectionStorage.SectionType.LIGHT_AND_DATA && lightingProvider.getDebugSectionType(LightLayer.BLOCK, pos) != LayerLightSectionStorage.SectionType.LIGHT_AND_DATA)
                 continue;
             gotLighting = true;
+            break;
         }
+        if (!gotLighting && !allEmpty) return false;
 
-        if (allEmpty&&!gotLighting) {
+        // Snapshot and group once on the caller thread. Each section job receives only its Domum
+        // entities, avoiding repeated traversal of the live block-entity map on ingest workers.
+        var domumBlockEntities = DomumOrnamentumCompat.captureBlockEntitiesBySection(chunk);
+        var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
+        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
+        var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk);
+
+        if (!gotLighting) {
             //Special case all empty chunk columns, we need to clear it out
             i = chunk.getMinSection() - 1;
             for (var section : chunk.getSections()) {
@@ -190,9 +197,6 @@ public class VoxelIngestService {
                     break;
                 }
             }
-        }
-
-        if (!gotLighting) {
             return false;
         }
 
@@ -247,19 +251,21 @@ public class VoxelIngestService {
         }
         this.service.shutdown();
         //Every queued task still holds a world ref - drain and release so worlds can close
-        IngestSection task;
-        while ((task = this.ingestQueue.poll()) != null) {
-            task.world().releaseRef();
+        while (!this.ingestQueue.isEmpty()) {
+            this.ingestQueue.removeFirst().world().releaseRef();
         }
     }
 
     /** 快照成功后才持有引用；与停止入队共用锁，避免清队列后再追加任务。 */
     private synchronized boolean queueIngest(IngestSection task) {
         if (!this.accepting || !this.service.isLive()) return false;
+        var key = new IngestKey(task.world, task.chunk, task.cx, task.cy, task.cz);
+        // 替换待处理快照，沿用原有队位、世界引用和执行许可。
+        if (this.ingestQueue.replace(key, task) != null) return true;
         task.world.acquireRef();
         boolean queued = false;
         try {
-            this.ingestQueue.add(task);
+            this.ingestQueue.put(key, task);
             queued = true;
             this.service.execute();
             return true;

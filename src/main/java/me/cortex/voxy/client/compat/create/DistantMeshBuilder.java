@@ -34,6 +34,31 @@ public final class DistantMeshBuilder {
         this.markedMaxX = this.maxX; this.markedMaxY = this.maxY; this.markedMaxZ = this.maxZ;
     }
 
+    // 烘焙轨道和导线时复用顶点统计，分段记录边界，避免保护整条曲线包围的地形。
+    public void beginSegment() {
+        mark();
+        minX = minY = minZ = Float.MAX_VALUE;
+        maxX = maxY = maxZ = -Float.MAX_VALUE;
+    }
+
+    public void endSegment(float[] bounds, int segment) {
+        int i = segment * 6;
+        if (vertexCount != markedVertices) {
+            bounds[i] = (minX + maxX) * .5f;
+            bounds[i + 1] = (minY + maxY) * .5f;
+            bounds[i + 2] = (minZ + maxZ) * .5f;
+            bounds[i + 3] = (maxX - minX) * .5f;
+            bounds[i + 4] = (maxY - minY) * .5f;
+            bounds[i + 5] = (maxZ - minZ) * .5f;
+        }
+        minX = Math.min(minX, markedMinX);
+        minY = Math.min(minY, markedMinY);
+        minZ = Math.min(minZ, markedMinZ);
+        maxX = Math.max(maxX, markedMaxX);
+        maxY = Math.max(maxY, markedMaxY);
+        maxZ = Math.max(maxZ, markedMaxZ);
+    }
+
     public void rollback() {
         this.buffer.position(this.markedPosition);
         this.vertexCount = this.markedVertices;

@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.compat.create;
 
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import net.minecraft.client.Minecraft;
@@ -54,6 +55,18 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     @Override
     public void onResourceReload() {
         KineticSnapshots.onResourceReload();
+    }
+
+    @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantKinetics) return;
+        for (var entry : it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterable(KineticSnapshots.sections())) {
+            long key = entry.getLongKey();
+            if (!batch.section(BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key))) continue;
+            for (var pos : entry.getValue().geoms.keySet()) {
+                batch.world(pos.getX() + .5, pos.getY() + .5, pos.getZ() + .5, .5, .5, .5);
+            }
+        }
     }
 
     @Override

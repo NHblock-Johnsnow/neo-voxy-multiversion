@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.compat.copycat;
 
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.AuxiliaryTableLoader;
 import me.cortex.voxy.client.compat.NearbyBuckets;
 import me.cortex.voxy.client.compat.create.DistantFaceCulling;
@@ -195,6 +196,15 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
     }
 
     // ---- 绘制与地形深度遮挡 -------------------------------------------
+
+    @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantCopycats || level != Minecraft.getInstance().level) return;
+        for (int i = 0; i < candidates.size(); i++) {
+            var entry = candidates.get(i);
+            if (entry.hasMesh()) batch.blocks(entry.key, entry.blocks);
+        }
+    }
 
     @Override
     public void render(AbstractRenderPipeline pipeline,

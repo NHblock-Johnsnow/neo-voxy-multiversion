@@ -19,6 +19,8 @@ layout(location = 15) uniform vec3 subLevelHalfExtent;
 #import <voxy:util/depthutils.glsl>
 
 in vec2 UV;
+flat in vec3 center;
+flat in vec3 extent;
 
 float stableWorldDither(vec3 cameraRelativePosition) {
     // An eighth-block 3-D grid works on horizontal and vertical faces alike. Integer hashing avoids
@@ -45,7 +47,7 @@ void main() {
     float sourceDepth = texture(depthTex, UV * scaleFactor).r;
     // Shader packs can leave sky depth very close to FAR without writing the
     // exact sentinel. Preserve the baseline tolerance to avoid masking sky.
-    if (boundaryGuardPass == 2 ? sourceDepth == FAR : abs(sourceDepth - FAR) < 1e-5) {
+    if (boundaryGuardPass >= 2 ? sourceDepth == FAR : abs(sourceDepth - FAR) < 1e-5) {
         discard;
     }
 
@@ -53,6 +55,15 @@ void main() {
             sourceDepth * depthRemap.z + depthRemap.w, 1.0);
     vec4 cameraRelative = invSrcProjection * sourceClip;
 
+    if (boundaryGuardPass == 3) {
+        vec3 pos = cameraRelative.xyz / cameraRelative.w;
+        // 容纳深度量化和矩阵运算误差，保留模型前后的地形淡入。
+        vec3 error = (abs(invSrcProjection[2].xyz) + abs(pos) * abs(invSrcProjection[2].w))
+                * (abs(depthRemap.z) / 16777215.0 / abs(cameraRelative.w)) + 0.001;
+        if (any(greaterThan(abs(pos - center), extent + error))) discard;
+        gl_FragDepth = projectDepth(pos);
+        return;
+    }
     if (boundaryGuardPass == 2) {
         // 只保留船体范围内已有的原版深度，不把空洞或后方地形误当成船体。
         vec4 local = clipToSubLevel * sourceClip;

@@ -150,7 +150,7 @@
   "voxy.config.compat.distantMekanismMachinesDistance": "Distant Mekanism machine distance",
   "voxy.config.compat.distantMekanismMachinesDistance.tooltip": "Maximum Mekanism machine LOD distance in chunks. Follow LOD uses Voxy's LOD radius.",
   "voxy.config.compat.distantMekanismRotorDistance": "Wind generator rotor spin distance",
-  "voxy.config.compat.distantMekanismRotorDistance.tooltip": "Maximum distance in blocks for animated wind generator blades in the LOD. Beyond this distance blades freeze in place to save performance; Off freezes all LOD blades.",
+  "voxy.config.compat.distantMekanismRotorDistance.tooltip": "Wind generator rotation distance in chunks. Follow LOD animates all visible distant rotors. Blades stay still beyond the selected distance or when set to Off.",
   "voxy.config.compat.distanceFollowLod": "Follow LOD",
   "voxy.config.compat.distanceChunks": "%s chunks",
   "voxy.config.compat.esSnowLod": "Seasonal snow LOD",

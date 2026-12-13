@@ -65,7 +65,33 @@ public final class MekanismCompat {
         if (isTransmitterPath(key.getPath())) return false;
         if (shape == RenderShape.ENTITYBLOCK_ANIMATED) return true;
         return !state.isSolidRender(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)
-                || !state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+                || !state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)
+                || Bounding.has(state);
+    }
+
+    // 满碰撞机器也可能通过占位方块扩展模型。只在状态缓存未命中时查询。
+    private static final class Bounding {
+        private static final java.lang.invoke.MethodHandle HAS = resolve();
+
+        private static java.lang.invoke.MethodHandle resolve() {
+            try {
+                String base = "mekanism.common.block.attribute.";
+                var method = Class.forName(base + "Attribute").getMethod("has", BlockState.class, Class.class);
+                return java.lang.invoke.MethodHandles.insertArguments(
+                        java.lang.invoke.MethodHandles.publicLookup().unreflect(method), 1, Class.forName(base + "AttributeHasBounding"));
+            } catch (ReflectiveOperationException e) {
+                return null;
+            }
+        }
+
+        static boolean has(BlockState state) {
+            if (HAS == null) return false;
+            try {
+                return (boolean) HAS.invokeExact(state);
+            } catch (Throwable e) {
+                throw new IllegalStateException(e);
+            }
+        }
     }
 
     private static boolean isTransmitterPath(String path) {

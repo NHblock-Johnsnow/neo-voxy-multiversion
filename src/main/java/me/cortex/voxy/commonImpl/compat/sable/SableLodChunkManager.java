@@ -100,7 +100,7 @@ public final class SableLodChunkManager {
             Set<UUID> plannedSubLevels = new HashSet<>();
 
             double nearBlocks = Math.max(2, level.getServer().getPlayerList().getViewDistance()) * 16.0 + 32.0;
-            double nearSq = nearBlocks * nearBlocks;
+            double nearSq = Math.min(nearBlocks * nearBlocks, maxHorizontalDistanceSquared);
 
             for (ServerSubLevel subLevel : container.getAllSubLevels()) {
                 if (subLevel.isRemoved()) {
@@ -108,12 +108,12 @@ public final class SableLodChunkManager {
                 }
 
                 BoundingBox3dc bounds = subLevel.boundingBox();
-                if (bounds == null || !isWithinHorizontalDistance(level, bounds, maxHorizontalDistanceSquared)) {
-                    continue;
-                }
+                if (bounds == null) continue;
+                double distanceSq = horizontalDistanceSq(level, bounds, nearSq);
+                if (distanceSq > maxHorizontalDistanceSquared) continue;
                 plannedSubLevels.add(subLevel.getUniqueId());
 
-                if (isWithinHorizontalDistance(level, bounds, nearSq)) {
+                if (distanceSq <= nearSq) {
                     addChunkBounds(level, bounds, desiredTicking, maxHorizontalDistanceSquared);
                     continue;
                 }
@@ -478,20 +478,22 @@ public final class SableLodChunkManager {
     }
 
     private static boolean isWithinHorizontalDistance(ServerLevel level, BoundingBox3dc bounds, double maxHorizontalDistanceSquared) {
-        double minX = bounds.minX();
-        double maxX = bounds.maxX();
-        double minZ = bounds.minZ();
-        double maxZ = bounds.maxZ();
+        return horizontalDistanceSq(level, bounds, maxHorizontalDistanceSquared) <= maxHorizontalDistanceSquared;
+    }
 
+    // 命中近距即可结束，否则保留最近距离用于远距判断。
+    private static double horizontalDistanceSq(ServerLevel level, BoundingBox3dc bounds, double stopAtSq) {
+        double minX = bounds.minX(), maxX = bounds.maxX();
+        double minZ = bounds.minZ(), maxZ = bounds.maxZ();
+        double nearest = Double.POSITIVE_INFINITY;
         for (var player : level.players()) {
             double dx = distanceToRange(player.getX(), minX, maxX);
             double dz = distanceToRange(player.getZ(), minZ, maxZ);
-            if ((dx * dx) + (dz * dz) <= maxHorizontalDistanceSquared) {
-                return true;
-            }
+            double distanceSq = dx * dx + dz * dz;
+            if (distanceSq <= stopAtSq) return distanceSq;
+            if (distanceSq < nearest) nearest = distanceSq;
         }
-
-        return false;
+        return nearest;
     }
 
     private static boolean isChunkWithinHorizontalDistance(ServerLevel level, ChunkPos chunkPos, double maxHorizontalDistanceSquared) {

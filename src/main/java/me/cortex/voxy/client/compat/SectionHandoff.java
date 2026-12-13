@@ -2,7 +2,6 @@ package me.cortex.voxy.client.compat;
 
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.VoxyClient;
-import me.cortex.voxy.client.core.rendering.LodBoundaryFade;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.SectionPos;
 
@@ -23,9 +22,8 @@ public final class SectionHandoff {
     public static long frameTimeNanos() { return frameTimeNanos; }
 
     public static double distanceSquared() {
-        var boundary = LodBoundaryFade.getDistances();
-        double distance = boundary.enabled() ? boundary.fadeStart()
-                : Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0;
+        // 专属模型按原版视距交接，地形淡入宽度不改变模型接管距离。
+        double distance = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0;
         return distance * distance;
     }
 

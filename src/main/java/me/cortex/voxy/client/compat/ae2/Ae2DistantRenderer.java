@@ -2,8 +2,10 @@ package me.cortex.voxy.client.compat.ae2;
 
 import me.cortex.voxy.client.compat.AuxiliaryTableLoader;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.NearbyBuckets;
 import me.cortex.voxy.client.compat.SectionHandoff;
+import me.cortex.voxy.client.core.rendering.LodBoundaryFade;
 import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.client.compat.create.DistantMeshBuilder;
 import me.cortex.voxy.client.compat.create.DistantShaders;
@@ -37,6 +39,8 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.model.data.ModelData;
 import org.joml.Matrix4f;
+
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -72,8 +76,8 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private final java.util.ArrayList<Entry> candidates = new java.util.ArrayList<>();
     private final HashSet<Entry> residentMeshes = new HashSet<>();
     private final LinkedHashSet<Entry> bakeQueue = new LinkedHashSet<>();
-    private final HashSet<Entry> queued = new HashSet<>();
-    private final HashSet<Long> baking = new HashSet<>();
+    // 切换世界不会取消后台任务，收到结果后再释放名额。
+    private final LongOpenHashSet baking = new LongOpenHashSet();
     private final Map<BlockState, FacadeVisual> facadeCache = new HashMap<>();
     private final Map<Item, SpriteVisual> partCache = new HashMap<>();
     private final SpriteVisual[] cableCache = new SpriteVisual[6 * 17];
@@ -94,7 +98,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private int lastBucketX = Integer.MIN_VALUE, lastBucketZ = Integer.MIN_VALUE;
     private int lastRefreshX = Integer.MIN_VALUE, lastRefreshY = Integer.MIN_VALUE, lastRefreshZ = Integer.MIN_VALUE;
     private double lastCandidateDistance = -1;
-    private int lastCandidateRadius = -1, worldGeneration, bakesInFlight;
+    private int lastCandidateRadius = -1, worldGeneration;
 
     public Ae2DistantRenderer() {
         Arrays.fill(this.bakerGrid, (short) -1);
@@ -147,7 +151,6 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     public void onResourceReload() {
         this.worldGeneration++;
         this.bakeQueue.clear();
-        this.queued.clear();
         this.cachedWhiteUv = null;
         this.facadeCache.clear();
         this.partCache.clear();
@@ -173,13 +176,25 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     }
 
     @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantAe2Cables || level != Minecraft.getInstance().level) return;
+        for (int i = 0; i < candidates.size(); i++) {
+            var entry = candidates.get(i);
+            var s = entry.snapshot;
+            if (batch.section(s.sx(), s.sy(), s.sz())) batch.holders(s.holders());
+        }
+    }
+
+    @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         if (this.sections.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantAe2Cables) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != this.level) return;
         pipeline.setupAndBindOpaque(viewport);
 
+        var boundary = LodBoundaryFade.getDistances();
         double handoffSq = SectionHandoff.distanceSquared();
+        boolean bypassFade = boundary.enabled();
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantAe2CablesMaxChunks);
         double maxDistSq = maxDist * maxDist;
         boolean bound = false, curved = false;
@@ -205,6 +220,12 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
                     glDepthMask(true);
                     glDisable(GL_CULL_FACE);
                     glDisable(GL_BLEND);
+                    if (bypassFade) {
+                        // 跳过地形抖动，仅给通过深度测试的模型像素保留真实深度。
+                        glEnable(GL_STENCIL_TEST);
+                        glStencilFunc(GL_ALWAYS, 3, 0xFF);
+                        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                    }
                     bound = true;
                 }
                 float tdx = (float) (ox - viewport.cameraX), tdy = (float) (oy - viewport.cameraY), tdz = (float) (oz - viewport.cameraZ);
@@ -214,6 +235,10 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             }
         } finally {
             if (bound) {
+                if (bypassFade) {
+                    glStencilFunc(GL_EQUAL, 1, 0x1);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                }
                 glUseProgram(0);
                 glBindVertexArray(0);
                 glEnable(GL_CULL_FACE);
@@ -252,7 +277,6 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
                 removed.closeMesh();
                 this.residentMeshes.remove(removed);
                 this.bakeQueue.remove(removed);
-                this.queued.remove(removed);
                 this.candidatesDirty = true;
             }
             return;
@@ -267,7 +291,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             existing.snapshot = s;
             existing.baked = false;
         }
-        if (distanceSq(s, cam.x, cam.y, cam.z) <= prefetchSq && this.queued.add(existing)) this.bakeQueue.add(existing);
+        if (distanceSq(s, cam.x, cam.y, cam.z) <= prefetchSq) this.bakeQueue.add(existing);
     }
 
     private void refreshCandidates(double cx, double cy, double cz, double maxDist) {
@@ -287,7 +311,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
                 Entry e = this.sections.get(key);
                 if (e != null && distanceSq(e.snapshot, cx, cy, cz) <= prefetchSq) {
                     this.candidates.add(e);
-                    if (!e.baked && !this.baking.contains(key) && this.queued.add(e)) this.bakeQueue.add(e);
+                    if (!e.baked && !this.baking.contains(key)) this.bakeQueue.add(e);
                 }
             }
         });
@@ -302,15 +326,14 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     }
 
     private void scheduleBakes(double cx, double cy, double cz, double prefetchSq) {
-        for (int checks = 32; this.bakesInFlight < MAX_BAKES_IN_FLIGHT && checks-- > 0 && !this.bakeQueue.isEmpty(); ) {
+        for (int checks = 32; this.baking.size() < MAX_BAKES_IN_FLIGHT && checks-- > 0 && !this.bakeQueue.isEmpty(); ) {
             Entry entry = this.bakeQueue.removeFirst();
-            this.queued.remove(entry);
             long key = Ae2Store.key(entry.snapshot.sx(), entry.snapshot.sy(), entry.snapshot.sz());
             if (this.sections.get(key) != entry || entry.baked || this.baking.contains(key)
                     || distanceSq(entry.snapshot, cx, cy, cz) > prefetchSq) continue;
             float[] whiteUv = resolveWhiteUv();
             if (whiteUv == null) {
-                if (this.queued.add(entry)) this.bakeQueue.add(entry);
+                this.bakeQueue.add(entry);
                 break;
             }
             Ae2Compat.SectionSnapshot snap = entry.snapshot;
@@ -319,7 +342,6 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             SpriteVisual[] cables = resolveCables(snap, whiteUv);
             int gen = this.worldGeneration;
             this.baking.add(key);
-            this.bakesInFlight++;
             this.bakeExecutor.execute(() -> {
                 DistantMeshBuilder.CpuMesh mesh = null;
                 try {
@@ -335,12 +357,13 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private void uploadCompleted(double cx, double cy, double cz, double prefetchSq) {
         int uploads = 0;
         for (BakeResult r; uploads < MAX_UPLOADS_PER_TICK && (r = this.completedBakes.poll()) != null; ) {
-            this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
             this.baking.remove(r.key);
             Entry entry = this.sections.get(r.key);
-            if (r.generation != this.worldGeneration || entry == null || entry.snapshot != r.snapshot
-                    || distanceSq(entry.snapshot, cx, cy, cz) > prefetchSq) {
+            boolean nearby = entry != null && distanceSq(entry.snapshot, cx, cy, cz) <= prefetchSq;
+            if (!nearby || r.generation != this.worldGeneration || entry.snapshot != r.snapshot) {
                 if (r.mesh != null) r.mesh.free();
+                // 旧任务占用期间，新快照可能已出队。
+                if (nearby) this.bakeQueue.add(entry);
                 continue;
             }
             entry.closeMesh();
@@ -353,8 +376,8 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     }
 
     private void discardCompletedBakes() {
+        this.candidatesDirty = true;
         for (BakeResult r; (r = this.completedBakes.poll()) != null; ) {
-            this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
             this.baking.remove(r.key);
             if (r.mesh != null) r.mesh.free();
         }
@@ -765,7 +788,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
 
     private void clearMeshes() {
         this.worldGeneration++;
-        this.bakeQueue.clear(); this.queued.clear(); this.baking.clear(); this.bakesInFlight = 0;
+        this.bakeQueue.clear();
         discardCompletedBakes();
         for (Entry e : this.sections.values()) e.closeMesh();
         this.sections.clear(); this.spatialBuckets.clear();

@@ -1,6 +1,13 @@
 package me.cortex.voxy.client.compat.create;
 
+import com.simibubi.create.content.contraptions.AbstractContraptionEntity;
+import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import net.minecraft.client.Minecraft;
@@ -25,6 +32,8 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
 
 public final class DistantContraptionRenderer implements LodPipelineHooks.Renderer {
     public static volatile int lastFrameDrawn;
+    private final Matrix4f model = new Matrix4f();
+    private final Matrix4f transform = new Matrix4f();
 
     //Snapshot refresh runs on the client tick, not in the render hook: baking uploads to GL, which
     //mid-pipeline would clobber the LOD buffer setup (same reason DistantTrackRenderer bakes on tick).
@@ -39,6 +48,27 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
         DistantContraptionManager.update(mc.level, cam.x, cam.y, cam.z, maxDist);
     }
 
+    private final java.util.ArrayList<AbstractContraptionEntity> liveEntities = new java.util.ArrayList<>();
+
+    @SubscribeEvent
+    public void onJoin(EntityJoinLevelEvent event) {
+        if (event.getLevel().isClientSide && event.getEntity() instanceof AbstractContraptionEntity entity) {
+            liveEntities.add(entity);
+        }
+    }
+
+    @SubscribeEvent
+    public void onUnload(LevelEvent.Unload event) {
+        if (event.getLevel().isClientSide()) liveEntities.removeIf(e -> e.level() == event.getLevel());
+    }
+
+    @SubscribeEvent
+    public void onLeave(EntityLeaveLevelEvent event) {
+        if (event.getLevel().isClientSide && event.getEntity() instanceof AbstractContraptionEntity entity) {
+            liveEntities.remove(entity);
+        }
+    }
+
     @Override
     public void onResourceReload() {
         DistantContraptionManager.onResourceReload();
@@ -46,9 +76,25 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
 
     @net.neoforged.bus.api.SubscribeEvent
     public void onLogout(net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        liveEntities.clear();
         DistantContraptionManager.clearAll();
     }
 
+
+    @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        var cfg = VoxyConfig.CONFIG;
+        var level = Minecraft.getInstance().level;
+        for (int i = 0; i < liveEntities.size(); i++) {
+            var entity = liveEntities.get(i);
+            if (entity.level() != level || entity.isRemoved()) continue;
+            if (entity instanceof CarriageContraptionEntity ? !cfg.distantTrains : !cfg.distantContraptions) continue;
+            if (DistantContraptionManager.hiddenThisFrame(entity)) continue;
+            var b = entity.getBoundingBox();
+            batch.world((b.minX + b.maxX) * .5, (b.minY + b.maxY) * .5, (b.minZ + b.maxZ) * .5,
+                    b.getXsize() * .5, b.getYsize() * .5, b.getZsize() * .5);
+        }
+    }
 
     @Override
     public void render(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
@@ -86,7 +132,6 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
         boolean curved = false;
         int drawn = 0;
         long nowNanos = System.nanoTime();
-        var transform = new Matrix4f();
         try {
             for (var snapEntry : snapshots.entrySet()) {
                 var snap = snapEntry.getValue();
@@ -127,8 +172,8 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
                 }
 
                 //VP · T(worldPos - camera) · M_local  (M_local = applyLocalTransforms, frozen)
-                DistantShaders.uploadModel(transform, viewProjection,
-                        transform.translation((float) dx, (float) dy, (float) dz).mul(snap.local()), curved);
+                this.model.translation((float) dx, (float) dy, (float) dz).mul(snap.local());
+                DistantShaders.uploadModel(this.transform, viewProjection, this.model, curved);
                 int light = snap.lightPacked();
                 glUniform2f(4,
                         (DistantLightSampler.block(light) * 16 + 8) / 256.0f,

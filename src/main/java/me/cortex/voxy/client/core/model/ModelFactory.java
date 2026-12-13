@@ -198,12 +198,36 @@ public class ModelFactory {
         if (this.idMappings[blockId] == -1) {
             this.idMappings[blockId] = 0;
         }
+        finishBake(blockId, false);
+    }
+
+    private volatile java.util.function.IntConsumer modelReady;
+
+    public void setModelReadyCallback(java.util.function.IntConsumer callback) {
+        this.modelReady = callback;
+    }
+
+    public boolean isBaking(int blockId) {
         this.blockStatesInFlightLock.lock();
         try {
-            this.blockStatesInFlight.remove(blockId);
+            return this.blockStatesInFlight.contains(blockId);
         } finally {
             this.blockStatesInFlightLock.unlock();
         }
+    }
+
+    private void finishBake(int blockId, boolean requirePending) {
+        boolean removed;
+        this.blockStatesInFlightLock.lock();
+        try {
+            removed = this.blockStatesInFlight.remove(blockId);
+        } finally {
+            this.blockStatesInFlightLock.unlock();
+        }
+        if (!removed && requirePending) throw new IllegalStateException("Model was not in flight: " + blockId);
+        // 先发布映射并释放模型锁，再唤醒网格任务。
+        var callback = this.modelReady;
+        if (removed && callback != null) callback.accept(blockId);
     }
 
     private static final ObjectSet<Block> LOGGED_BAKE_FAILURE = new ObjectOpenHashSet<>();
@@ -367,10 +391,9 @@ public class ModelFactory {
         }
 
         while (!Thread.currentThread().isInterrupted() && this.processModelResult());
+        // 预留中的模型尚不可执行，入队后由请求方唤醒。
         return !Thread.currentThread().isInterrupted()
-                && (this.blockStatesInFlight.size() != 0
-                || !this.blockBakeQueue.isEmpty()
-                || !this.biomeQueue.isEmpty());
+                && (!this.blockBakeQueue.isEmpty() || !this.biomeQueue.isEmpty());
     }
 
     public void drainBlendPalette() {
@@ -497,13 +520,7 @@ public class ModelFactory {
             throw new IllegalStateException("Block id already added: " + blockId + " for state: " + blockState);
         }
 
-        this.blockStatesInFlightLock.lock();
-        if (!this.blockStatesInFlight.contains(blockId)) {
-            this.blockStatesInFlightLock.unlock();
-            throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
-        }
-        this.blockStatesInFlightLock.unlock();
-
+        if (!this.isBaking(blockId)) throw new IllegalStateException("Model was not in flight: " + blockId);
 
         boolean isFluid = isFluidBlockState(blockState);
         int fluidKind = isFluid ? this.getOrCreateFluidKind(blockState.getFluidState()) : 0;
@@ -556,13 +573,7 @@ public class ModelFactory {
                 if (fluidKind != 0) {
                     this.fluidKinds[modelId] = fluidKind;
                 }
-                //Remove from flight
-                this.blockStatesInFlightLock.lock();
-                if (!this.blockStatesInFlight.remove(blockId)) {
-                    this.blockStatesInFlightLock.unlock();
-                    throw new IllegalStateException();
-                }
-                this.blockStatesInFlightLock.unlock();
+                this.finishBake(blockId, true);
                 return null;
             } else {//Not a duplicate so create a new entry
                 modelId = this.modelTexture2id.size();
@@ -851,12 +862,7 @@ public class ModelFactory {
         //Set the mapping at the very end
         this.idMappings[blockId] = modelId;
 
-        this.blockStatesInFlightLock.lock();
-        if (!this.blockStatesInFlight.remove(blockId)) {
-            this.blockStatesInFlightLock.unlock();
-            throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
-        }
-        this.blockStatesInFlightLock.unlock();
+        this.finishBake(blockId, true);
 
         this.pendingEntry = null;
         this.pendingModelId = -1;

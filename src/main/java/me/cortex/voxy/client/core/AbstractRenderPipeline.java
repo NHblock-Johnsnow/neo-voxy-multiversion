@@ -97,7 +97,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
         try {
             this.fb = new DepthFramebuffer(GL_DEPTH24_STENCIL8);
-            this.depthStencilSetup = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/setup_stencil_depth.frag");
+            this.depthStencilSetup = new FullscreenBlit(properties, "voxy:post/setup_stencil_depth.vert", "voxy:post/setup_stencil_depth.frag");
             this.sentinelRestore = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/depth0.frag");
         } catch (RuntimeException | Error failure) {
             this.releaseBaseResources(new ExceptionCleanup(failure));
@@ -253,8 +253,8 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             glStencilMask(0xFF);
         }
 
-        if (boundary.enabled() && me.cortex.voxy.client.compat.ShipBorne.anyShipPresent()) {
-            me.cortex.voxy.client.compat.sable.SableNativeDepthProtection.restore(
+        if (boundary.enabled()) {
+            me.cortex.voxy.client.compat.NativeDepthProtection.restore(
                     viewport, this.depthStencilSetup, boundary.fadeStart());
         }
 

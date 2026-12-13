@@ -9,8 +9,9 @@ import com.simibubi.create.content.trains.graph.TrackNodeLocation;
 import com.simibubi.create.content.trains.track.TrackBlock;
 import com.simibubi.create.content.trains.track.TrackShape;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.config.VoxyConfig;
-import me.cortex.voxy.client.core.rendering.LodBoundaryFade;
+import me.cortex.voxy.client.compat.SectionHandoff;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.common.Logger;
 import net.minecraft.client.Minecraft;
@@ -53,10 +54,12 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         final double ox, oy, oz;
         final BlockPos gate;
         final boolean bezier;
+        final float[] bounds;
         //Last time isSectionCompiled was true, for the straight-track handover hysteresis
         long lastCompiledMs;
 
-        MeshUnit(DistantMesh mesh, double ox, double oy, double oz, BlockPos gate, boolean bezier) {
+        MeshUnit(DistantMesh mesh, double ox, double oy, double oz, BlockPos gate, boolean bezier, float[] bounds) {
+            this.bounds = bounds;
             this.mesh = mesh;
             this.ox = ox;
             this.oy = oy;
@@ -105,6 +108,16 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
     public static volatile int lastFrameTilesDrawn;
 
     @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantTracks || Minecraft.getInstance().level != bakedLevel) return;
+        for (int i = 0; i < units.size(); i++) {
+            var unit = units.get(i);
+            if (!batch.section(unit.gate.getX() >> 4, unit.gate.getY() >> 4, unit.gate.getZ() >> 4, unit.bezier)) continue;
+            batch.segments(unit.ox, unit.oy, unit.oz, unit.mesh, unit.bounds);
+        }
+    }
+
+    @Override
     public void render(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         pipeline.setupAndBindOpaque(viewport);
         //renderCommon only reads viewProjection (copies via transform.set), never mutates it
@@ -128,11 +141,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
 
         double maxDist = cfg.createRenderDistance(cfg.distantTrackMaxChunks) + 64;
         double maxDistSq = maxDist * maxDist;
-        var boundary = LodBoundaryFade.getDistances();
-        double handoffDist = boundary.enabled()
-                ? boundary.fadeStart()
-                : mc.options.getEffectiveRenderDistance() * 16.0;
-        double handoffDistSq = handoffDist * handoffDist;
+        double handoffDistSq = SectionHandoff.distanceSquared();
 
         DistantShaders.forPipeline(pipeline, false).bind();
         DistantShaders.bindTextures();
@@ -571,20 +580,24 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
     private void bakeSection(Minecraft mc, long sectionKey, List<StraightBlock> blocks, List<MeshUnit> replacement) {
         int sx = BlockPos.getX(sectionKey) << 4, sy = BlockPos.getY(sectionKey) << 4, sz = BlockPos.getZ(sectionKey) << 4;
         var dispatcher = mc.getBlockRenderer();
+        float[] bounds = new float[blocks.size() * 6];
         var builder = new DistantMeshBuilder();
         try {
             try (var lightSampler = DistantLightSampler.batch(mc.level)) {
+                int index = 0;
                 for (StraightBlock entry : blocks) {
+                    builder.beginSegment();
                     int light = lightSampler.sample(entry.pos().getX(), entry.pos().getY(), entry.pos().getZ());
                     builder.blockModel(entry.state(), dispatcher.getBlockModel(entry.state()),
                             entry.pos().getX() - sx, entry.pos().getY() - sy, entry.pos().getZ() - sz,
                             DistantLightSampler.sky(light), DistantLightSampler.block(light), null);
+                    builder.endSegment(bounds, index++);
                 }
             }
             var mesh = builder.build();
             if (mesh != null) {
                 BlockPos gate = new BlockPos(sx + 8, sy + 8, sz + 8);
-                replacement.add(new MeshUnit(mesh, sx, sy, sz, gate, false));
+                replacement.add(new MeshUnit(mesh, sx, sy, sz, gate, false, bounds));
             }
         } finally {
             builder.discard();
@@ -606,24 +619,29 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         var builder = new DistantMeshBuilder();
         try {
             var segments = bc.getBakedSegments();
+            var girders = bc.hasGirder ? bc.getBakedGirders() : null;
+            int rails = segments.length - 1;
+            float[] bounds = new float[(rails + (girders == null ? 0 : girders.length - 1)) * 6];
             var holder = bc.getMaterial().getModelHolder();
             var tie = holder.tie().get();
             var left = holder.leftSegment().get();
             var right = holder.rightSegment().get();
             for (int i = 1; i < segments.length; i++) {
+                builder.beginSegment();
                 float frac = (float) i / (segments.length - 1);
                 int sky = java.lang.Math.round(net.minecraft.util.Mth.lerp(frac, DistantLightSampler.sky(lightA), DistantLightSampler.sky(lightB)));
                 int block = java.lang.Math.round(net.minecraft.util.Mth.lerp(frac, DistantLightSampler.block(lightA), DistantLightSampler.block(lightB)));
                 builder.transformedModel(tie, segments.tieTransform[i].pose(), sky, block);
                 builder.transformedModel(left, segments.railTransforms[i].getFirst().pose(), sky, block);
                 builder.transformedModel(right, segments.railTransforms[i].getSecond().pose(), sky, block);
+                builder.endSegment(bounds, i - 1);
             }
-            if (bc.hasGirder) {
-                var girders = bc.getBakedGirders();
+            if (girders != null) {
                 var middle = AllPartialModels.GIRDER_SEGMENT_MIDDLE.get();
                 var top = AllPartialModels.GIRDER_SEGMENT_TOP.get();
                 var bottom = AllPartialModels.GIRDER_SEGMENT_BOTTOM.get();
                 for (int i = 1; i < girders.length; i++) {
+                    builder.beginSegment();
                     float frac = (float) i / (girders.length - 1);
                     int sky = java.lang.Math.round(net.minecraft.util.Mth.lerp(frac, DistantLightSampler.sky(lightA), DistantLightSampler.sky(lightB)));
                     int block = java.lang.Math.round(net.minecraft.util.Mth.lerp(frac, DistantLightSampler.block(lightA), DistantLightSampler.block(lightB)));
@@ -635,11 +653,12 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                             builder.transformedModel(isTop ? top : bottom, girders.beamCaps[i].get(isTop).get(first).pose(), sky, block);
                         }
                     }
+                    builder.endSegment(bounds, rails + i - 1);
                 }
             }
             var mesh = builder.build();
             if (mesh != null) {
-                replacement.add(new MeshUnit(mesh, anchor.getX(), anchor.getY(), anchor.getZ(), anchor, true));
+                replacement.add(new MeshUnit(mesh, anchor.getX(), anchor.getY(), anchor.getZ(), anchor, true, bounds));
             }
         } finally {
             builder.discard();

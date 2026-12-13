@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core.rendering.building;
 
 import me.cortex.voxy.common.util.ExceptionCleanup;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import me.cortex.voxy.client.core.model.IdNotYetComputedException;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
@@ -28,6 +29,7 @@ public class RenderGenerationService {
     private static final AtomicInteger COUNTER = new AtomicInteger();
     private static final class BuildTask {
         WorldSection section;
+        BuildTask nextWaiting;
         final long position;
         boolean hasDoneModelRequestInner;
         boolean hasDoneModelRequestOuter;
@@ -48,6 +50,7 @@ public class RenderGenerationService {
 
     private final AtomicInteger holdingSectionCount = new AtomicInteger();//Used to limit section holding
 
+    private Int2ObjectOpenHashMap<BuildTask> waiting = new Int2ObjectOpenHashMap<>();
     private final AtomicInteger taskQueueCount = new AtomicInteger();
     private final PriorityBlockingQueue<BuildTask> taskQueue = new PriorityBlockingQueue<>(5000, (a,b)-> Long.compareUnsigned(a.priority, b.priority));
     private final StampedLock taskMapLock = new StampedLock();
@@ -75,6 +78,7 @@ public class RenderGenerationService {
                 this.processJob(factory, seenMissed);
             }, factory::free);
         }, 10, "Section mesh generation service");
+        modelBakery.factory.setModelReadyCallback(this::modelReady);
     }
 
     public void setResultConsumer(Consumer<BuiltSection> consumer) {
@@ -249,12 +253,8 @@ public class RenderGenerationService {
                 }
 
                 task.updatePriority();
-                this.taskQueue.add(task);
                 this.taskQueueCount.incrementAndGet();
-
-                if (this.service.isLive()) {//Only execute if were not dead
-                    this.service.execute();//Since we put in queue, release permit
-                }
+                if (!e.isIdBlockId || !this.waitForModel(e.id, task)) this.schedule(task);
             }
         }
 
@@ -275,48 +275,65 @@ public class RenderGenerationService {
     }
 
 
-    public void enqueueTask(long pos) {
-        if (!this.service.isLive()) {
-            return;
-        }
-        boolean[] isOurs = new boolean[1];
-        long stamp = this.taskMapLock.writeLock();
-        BuildTask task = this.taskMap.computeIfAbsent(pos, p->{
-                isOurs[0] = true;
-                return new BuildTask(p);
-            });
-        this.taskMapLock.unlockWrite(stamp);
+    private void schedule(BuildTask task) {
+        this.taskQueue.add(task);
+        if (this.service.isLive()) this.service.execute();
+    }
 
-        if (isOurs[0]) {//If its not ours we dont care about it
-            //Set priority and insert into queue and execute
-            task.updatePriority();
-            this.taskQueue.add(task);
-            this.taskQueueCount.incrementAndGet();
-            this.service.execute();
+    // 登记和唤醒共用一把锁，完成事件先到时直接重新排队。
+    private synchronized boolean waitForModel(int blockId, BuildTask task) {
+        if (this.waiting == null || !this.modelBakery.factory.isBaking(blockId)) return false;
+        task.nextWaiting = this.waiting.put(blockId, task);
+        return true;
+    }
+
+    private synchronized void modelReady(int blockId) {
+        if (this.waiting == null) return;
+        BuildTask task = this.waiting.remove(blockId);
+        while (task != null) {
+            BuildTask next = task.nextWaiting;
+            task.nextWaiting = null;
+            this.schedule(task);
+            task = next;
         }
     }
 
+    public void enqueueTask(long pos) {
+        if (!this.service.isLive()) return;
+        BuildTask task;
+        long stamp = this.taskMapLock.writeLock();
+        try {
+            if (this.taskMap.containsKey(pos)) return;
+            task = new BuildTask(pos);
+            this.taskMap.put(pos, task);
+        } finally {
+            this.taskMapLock.unlockWrite(stamp);
+        }
+        task.updatePriority();
+        this.taskQueueCount.incrementAndGet();
+        this.schedule(task);
+    }
 
     public void shutdown() {
         var cleanup = new ExceptionCleanup(null);
-        // 先停止调度并等待在途任务，剩余队列只需清理一遍。
+        // 先隔离迟到的唤醒，再等在途任务退出。所有未完成任务仍由 taskMap 持有。
+        this.modelBakery.factory.setModelReadyCallback(null);
+        synchronized (this) {
+            this.waiting = null;
+        }
         cleanup.run(this.service::shutdown);
         long stamp = this.taskMapLock.writeLock();
         try {
-            BuildTask task;
-            while ((task = this.taskQueue.poll()) != null) {
+            this.taskQueue.clear();
+            for (BuildTask task : this.taskMap.values()) {
                 this.taskQueueCount.decrementAndGet();
                 if (task.section != null) {
-                    var section = task.section;
-                    task.section = null;
                     this.holdingSectionCount.decrementAndGet();
-                    cleanup.run(section::release);
-                }
-                if (this.taskMap.remove(task.position) != task) {
-                    cleanup.run(() -> { throw new IllegalStateException("Mesh task map mismatch"); });
+                    cleanup.run(task.section::release);
                 }
             }
-            if (this.taskQueueCount.get() != 0 || !this.taskMap.isEmpty() || this.holdingSectionCount.get() != 0) {
+            this.taskMap.clear();
+            if (this.taskQueueCount.get() != 0 || this.holdingSectionCount.get() != 0) {
                 cleanup.run(() -> { throw new IllegalStateException("Mesh task cleanup incomplete"); });
             }
         } finally {

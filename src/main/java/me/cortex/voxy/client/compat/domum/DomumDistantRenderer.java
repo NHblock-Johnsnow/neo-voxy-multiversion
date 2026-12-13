@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.compat.domum;
 
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.AuxiliaryTableLoader;
 import me.cortex.voxy.client.compat.NearbyBuckets;
 import me.cortex.voxy.client.compat.SectionHandoff;
@@ -168,6 +169,15 @@ public final class DomumDistantRenderer implements LodPipelineHooks.Renderer {
     @SubscribeEvent
     public void logout(ClientPlayerNetworkEvent.LoggingOut event) {
         unbindStorage();
+    }
+
+    @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantDomum || level != Minecraft.getInstance().level) return;
+        for (int i = 0; i < candidates.size(); i++) {
+            var entry = candidates.get(i);
+            if (entry.mesh != null) batch.blocks(entry.key, entry.blocks);
+        }
     }
 
     @Override

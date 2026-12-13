@@ -37,6 +37,8 @@ import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -126,9 +128,6 @@ public final class CreateTrainSampler {
             java.util.concurrent.atomic.AtomicReference<ContraptionPosesPayload> latest) {}
     private record ContraptionVisibility(ResourceKey<Level> dimension, int count, Vec3 playerPosition,
                                          double minimumDistanceSq, double maximumDistanceSq, long revision) {}
-
-    //Key for the per-round pose cache: a carriage pose is identical for every player in a dimension
-    private record PoseKey(long shapeId, ResourceKey<Level> dim) {}
 
     private static Field serialisedEntityField;
 
@@ -429,7 +428,7 @@ public final class CreateTrainSampler {
         lastTrainsSeen = trains.size();
         double streamMax = DistantTrainConfig.maxDistance();
         double streamMaxSq = streamMax * streamMax;
-        Map<PoseKey, CarriagePose> poseRoundCache = new java.util.HashMap<>();
+        Map<ResourceKey<Level>, Long2ObjectOpenHashMap<CarriagePose>> posesByLevel = new java.util.HashMap<>();
         for (ServerPlayer player : players) {
             if (this.session != session) return;
             if (session.loggedOut.contains(player.getUUID())) continue;
@@ -442,6 +441,8 @@ public final class CreateTrainSampler {
             var nowVisible = new HashSet<UUID>();
             var shapesByTrain = session.sentShapes.computeIfAbsent(player.getUUID(), k -> new ConcurrentHashMap<>());
             double minDist = minSendDistance(server, player);
+            double minDistSq = minDist * minDist;
+            Long2ObjectOpenHashMap<CarriagePose> poseRoundCache = null;
 
             for (Train train : trains) {
                 if (this.session != session || outgoing.isClosed()) break;
@@ -453,7 +454,7 @@ public final class CreateTrainSampler {
                         continue;
                     }
                     double distSq = dce.positionAnchor.distanceToSqr(playerPos);
-                    if (distSq < minDist * minDist || distSq > streamMaxSq) {
+                    if (distSq < minDistSq || distSq > streamMaxSq) {
                         continue;
                     }
 
@@ -472,8 +473,11 @@ public final class CreateTrainSampler {
                         Logger.info("Distant train sampling active: first carriage shape queued for " + player.getGameProfile().getName());
                     }
 
-                    //Pose is player-independent - compute once per (shapeId, dimension) per round
-                    CarriagePose pose = poseRoundCache.get(new PoseKey(shapeId, playerDim));
+                    // 首次看见车厢时取本维度缓存，同轮玩家共享姿态。
+                    if (poseRoundCache == null) {
+                        poseRoundCache = posesByLevel.computeIfAbsent(playerDim, dim -> new Long2ObjectOpenHashMap<>());
+                    }
+                    CarriagePose pose = poseRoundCache.get(shapeId);
                     if (pose != null) {
                         me.cortex.voxy.commonImpl.PerfStats.trainPoseCacheHit.increment();
                     }
@@ -491,7 +495,7 @@ public final class CreateTrainSampler {
                         pose = new CarriagePose(i, shapeId,
                                 dce.positionAnchor.x, dce.positionAnchor.y, dce.positionAnchor.z, yaw, pitch,
                                 buildBogeyPoses(train, carriage, playerDim));
-                        poseRoundCache.put(new PoseKey(shapeId, playerDim), pose);
+                        poseRoundCache.put(shapeId, pose);
                     }
 
                     if (poses == null) {

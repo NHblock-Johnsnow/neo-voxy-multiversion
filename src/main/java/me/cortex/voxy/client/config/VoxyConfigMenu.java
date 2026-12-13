@@ -614,11 +614,12 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                 new IntOption(
                                         "voxy:distant_mekanism_rotor_distance",
                                         Component.translatable("voxy.config.compat.distantMekanismRotorDistance"),
-                                        ()->cfg.distantMekanismRotorMaxBlocks, v->cfg.distantMekanismRotorMaxBlocks=v,
-                                        new Range(0, 1024, 32))
-                                        .setFormatter(v -> v == 0
+                                        () -> rotorDistanceOption(cfg.distantMekanismRotorMaxBlocks),
+                                        v -> cfg.distantMekanismRotorMaxBlocks = v < 0 ? 0 : v == 0 ? -1 : v * 16,
+                                        new Range(-8, 192, 8))
+                                        .setFormatter(v -> v < 0
                                                 ? Component.translatable("voxy.config.general.biomeBlendRadius.off")
-                                                : Component.translatable("voxy.config.unit.blocks", v))
+                                                : formatCreateDistance(v))
                                         .setEnablerInherit("voxy:distant_mekanism_machines")
                                         .setImpact(OptionImpact.LOW)
                         ).setEnablerInherit(s->mekanismInstalled),
@@ -638,6 +639,12 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                         ).setEnablerInherit(s->seasonsInstalled)
                 ).setEnabler("voxy:enabled");
     }
+    // 保留旧配置的格数和停转值，滑块用区块，零档跟随LOD。
+    private static int rotorDistanceOption(int blocks) {
+        if (blocks <= 0) return blocks == 0 ? -8 : 0;
+        return Math.max(1, (blocks + 64) / 128) * 8;
+    }
+
     private static Component formatCreateDistance(int chunks) {
         return chunks == 0
                 ? Component.translatable("voxy.config.compat.distanceFollowLod")

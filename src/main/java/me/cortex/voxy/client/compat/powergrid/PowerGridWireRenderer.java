@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.compat.powergrid;
 
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.create.DistantLightSampler;
 import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.client.compat.create.DistantMeshBuilder;
@@ -86,6 +87,7 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     private static final class Entry implements Runnable {
         Source source;
         DistantMesh mesh;
+        float[] bounds;
         long signature;
         long lastSavedMs;
         boolean savePending;
@@ -223,6 +225,18 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     }
 
     @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        var level = Minecraft.getInstance().level;
+        if (!VoxyConfig.CONFIG.distantPowerGridWires || level == null || !level.dimension().location().equals(loadedDimension)) return;
+        for (var id : live.keySet()) {
+            var entry = wires.get(id);
+            if (entry == null || entry.mesh == null) continue;
+            var s = entry.source;
+            batch.segments((s.x1 + s.x2) * .5, s.y1, (s.z1 + s.z2) * .5, entry.mesh, entry.bounds);
+        }
+    }
+
+    @Override
     public void render(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         lastFrameDrawn = 0;
         var cfg = VoxyConfig.CONFIG;
@@ -273,7 +287,7 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         }
     }
 
-    private static DistantMesh bake(ClientLevel level, Source s, Runnable onWarm) {
+    private static DistantMesh bake(ClientLevel level, Source s, Entry wire) {
         var builder = new DistantMeshBuilder(false);
         try {
             var sprite = Minecraft.getInstance().getBlockRenderer().getBlockModel(Blocks.WHITE_CONCRETE.defaultBlockState())
@@ -283,15 +297,18 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
             double ox = (s.x1 + s.x2) * 0.5, oy = s.y1, oz = (s.z1 + s.z2) * 0.5;
             if (s.shape == SHAPE_POLYLINE) {
                 double[] points = s.points;
+                wire.bounds = new float[(points.length / 3 - 1) * 6];
                 for (int i = 3; i < points.length; i += 3) {
                     Vec3 previous = new Vec3(points[i - 3] - ox, points[i - 2] - oy, points[i - 1] - oz);
                     Vec3 next = new Vec3(points[i] - ox, points[i + 1] - oy, points[i + 2] - oz);
                     if (previous.distanceToSqr(next) < 1.0e-10) continue;
                     Vec3 worldMid = previous.add(next).scale(0.5).add(ox, oy, oz);
                     int light = DistantLightSampler.samplePeek(level, (int) Math.floor(worldMid.x),
-                            (int) Math.floor(worldMid.y), (int) Math.floor(worldMid.z), onWarm);
+                            (int) Math.floor(worldMid.y), (int) Math.floor(worldMid.z), wire);
+                    builder.beginSegment();
                     emitPrism(builder, previous, next, Math.max(0.0225f, s.thickness), u, v,
                             DistantLightSampler.sky(light), DistantLightSampler.block(light), s.color);
+                    builder.endSegment(wire.bounds, i / 3 - 1);
                 }
                 return builder.buildPolyline();
             }
@@ -299,14 +316,17 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
             double vertical = s.y2 - s.y1;
             int segments = Math.clamp((int) Math.ceil(s.length / 2.0), 5, MAX_SEGMENTS);
             Catenary curve = new Catenary(horizontal, vertical, Math.max(s.length, Math.sqrt(horizontal * horizontal + vertical * vertical) + 0.001));
+            wire.bounds = new float[segments * 6];
             Vec3 previous = point(curve, 0, segments, hx, hz, horizontal);
             for (int i = 1; i <= segments; i++) {
                 Vec3 next = point(curve, i, segments, hx, hz, horizontal);
                 Vec3 worldMid = previous.add(next).scale(0.5).add(ox, oy, oz);
                 int light = DistantLightSampler.samplePeek(level, (int) Math.floor(worldMid.x),
-                        (int) Math.floor(worldMid.y), (int) Math.floor(worldMid.z), onWarm);
+                        (int) Math.floor(worldMid.y), (int) Math.floor(worldMid.z), wire);
+                builder.beginSegment();
                 emitPrism(builder, previous, next, Math.max(0.0225f, s.thickness), u, v,
                         DistantLightSampler.sky(light), DistantLightSampler.block(light), s.color);
+                builder.endSegment(wire.bounds, i - 1);
                 previous = next;
             }
             return builder.buildPolyline();

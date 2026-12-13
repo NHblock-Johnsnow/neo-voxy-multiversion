@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.compat.sable;
 
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.core.RenderProperties;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
 import me.cortex.voxy.client.core.gl.GlFramebuffer;
@@ -11,7 +12,7 @@ import static org.lwjgl.opengl.GL45C.*;
 
 /** 在光影读取深度前，补入 LOD 之后才画出的远处不透明船体。 */
 public final class SableShaderDepthPublisher {
-    private final SableNativeDepthProtection.Prepared prepared = new SableNativeDepthProtection.Prepared();
+    private final NativeDepthProtection.Prepared prepared = new NativeDepthProtection.Prepared();
     private final State state = new State();
     private final float[] matrix = new float[16];
     private GlFramebuffer opaqueView, translucentView;
@@ -22,8 +23,10 @@ public final class SableShaderDepthPublisher {
                         int sourceDepth, int sourceWidth, int sourceHeight,
                         GlTexture opaqueDepth, GlTexture translucentDepth,
                         RenderProperties properties) {
-        if (sourceDepth == 0 || sourceWidth <= 0 || sourceHeight <= 0
-                || !this.prepared.prepare(viewport, VoxyRenderSystem.getRenderDistance())) return;
+        if (sourceDepth == 0 || sourceWidth <= 0 || sourceHeight <= 0) return;
+        this.prepared.begin(viewport);
+        SableNativeDepthProtection.collect(this.prepared, viewport, VoxyRenderSystem.getRenderDistance());
+        if (this.prepared.isEmpty()) return;
 
         if (this.opaqueView == null) {
             this.opaqueView = new GlFramebuffer().name("Sable opaque depth view");

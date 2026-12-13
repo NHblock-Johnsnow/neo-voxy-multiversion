@@ -234,8 +234,8 @@ public class VoxyNeoForgeConfig {
             .defineInRange("distantMekanismMachinesMaxChunks", 0, 0, 192);
 
     private static final ModConfigSpec.IntValue DISTANT_MEKANISM_ROTOR_MAX_BLOCKS = BUILDER
-            .comment("Maximum distance in blocks for animated wind generator rotors. 0 disables rotation.")
-            .defineInRange("distantMekanismRotorMaxBlocks", 384, 0, 1024);
+            .comment("Wind generator rotation range in blocks. -1 follows LOD, 0 stops rotation.")
+            .defineInRange("distantMekanismRotorMaxBlocks", -1, -1, 192 * 16);
 
     public static final ModConfigSpec SPEC = BUILDER.build();
 

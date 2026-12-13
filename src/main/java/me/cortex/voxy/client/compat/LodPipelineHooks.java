@@ -53,6 +53,8 @@ public final class LodPipelineHooks {
         // depthFunc 是管线使用的近距离比较函数：反向 Z 为 GEQUAL，否则为 LEQUAL。
         void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc);
 
+        default void collectNativeDepth(NativeDepthProtection.Batch batch) {}
+
         default void onResourceReload() {}
     }
 
@@ -72,6 +74,10 @@ public final class LodPipelineHooks {
 
     private static final List<Renderer> RENDERERS = new CopyOnWriteArrayList<>();
     private static final List<TranslucentRenderer> TRANSLUCENT_RENDERERS = new CopyOnWriteArrayList<>();
+    static void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        for (int i = 0; i < RENDERERS.size(); i++) RENDERERS.get(i).collectNativeDepth(batch);
+    }
+
     private static boolean errored;
 
     // /voxy 调试命令使用的一次性深度探针；读取结束后立即清除请求。
