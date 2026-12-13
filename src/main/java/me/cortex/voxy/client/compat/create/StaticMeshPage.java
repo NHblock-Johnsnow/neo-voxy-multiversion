@@ -12,11 +12,13 @@ final class StaticMeshPage {
     private final AllocationArena arena = new AllocationArena();
     final int buffer = glCreateBuffers();
     final int vao;
-    private int available;
+    static long allocated, used;
+    private int available, largestPossible;
     int offset;
 
     private StaticMeshPage(int size) {
-        available = size;
+        available = largestPossible = size;
+        allocated += (long) size * DistantMesh.STRIDE;
         arena.setLimit(size);
         glNamedBufferData(buffer, (long) size * DistantMesh.STRIDE, GL_STATIC_DRAW);
         vao = DistantMesh.createVao(buffer);
@@ -29,7 +31,7 @@ final class StaticMeshPage {
         if (vertices > CAPACITY / 2) return null;
         for (int i = pages.size() - 1; i >= 0; i--) {
             var page = pages.get(i);
-            if (page.available >= vertices && page.reserve(vertices)) return page;
+            if (page.largestPossible >= vertices && page.reserve(vertices)) return page;
         }
         // 小场景从256 KiB开始，按需增长到每页8 MiB。
         int target = CAPACITY >> Math.max(0, 5 - pages.size() * 2);
@@ -42,14 +44,23 @@ final class StaticMeshPage {
 
     private boolean reserve(int vertices) {
         offset = (int) arena.alloc(vertices);
-        if (offset == AllocationArena.SIZE_LIMIT) return false;
+        if (offset == AllocationArena.SIZE_LIMIT) {
+            largestPossible = vertices - 1;
+            return false;
+        }
+        used += (long) vertices * DistantMesh.STRIDE;
         available -= vertices;
+        largestPossible = Math.min(largestPossible, available);
         return true;
     }
 
     void release(int vertex) {
-        available += arena.free(vertex);
+        int freed = (int) arena.free(vertex);
+        available += freed;
+        largestPossible = available;
+        used -= (long) freed * DistantMesh.STRIDE;
         if (arena.getSize() != 0) return;
+        allocated -= (long) available * DistantMesh.STRIDE;
         pages.remove(this);
         glDeleteVertexArrays(vao);
         glDeleteBuffers(buffer);

@@ -14,6 +14,7 @@ layout(location = 6) in uint aCustomId;
 #if !defined(UNIFORM_LIGHT) && !defined(TRAIN_DEPTH_REPLAY) && !defined(TRANSLUCENT)
 #define STATIC_BATCH
 layout(location = 7) in vec3 aOrigin;
+layout(location = 24) uniform mat4 uRotorTransforms[32];
 #endif
 
 //Full transform: (pipeline MVP or vanilla proj*view) * model
@@ -64,7 +65,7 @@ void main() {
     // 批量绘制的顶点已经按层级烘焙，负值标记独立的实例平移。
     vec3 position = aPos;
     #ifdef STATIC_BATCH
-    if (uMeshLod.z < 0.0) position += aOrigin;
+    if (uMeshLod.z == -1.0) position += aOrigin;
     #endif
     if (uMeshLod.x > 0.0) position = floor(aPos / uMeshLod.x) * uMeshLod.x;
     if (uMeshLod.z > 0.0) {
@@ -79,6 +80,10 @@ void main() {
         fLodClip.xy += distantTaaShift() * fLodClip.w;
         #endif
     } else {
+        #ifdef STATIC_BATCH
+        if (uMeshLod.z == -2.0) gl_Position = uRotorTransforms[gl_InstanceID] * vec4(position, 1.0);
+        else
+        #endif
         gl_Position = uTransform * vec4(position, 1.0);
         #ifdef TRAIN_DEPTH_REPLAY
         // 回写沿用原版投影，LOD 遮挡采样则匹配光影抖动。

@@ -53,10 +53,23 @@ public final class DistantMesh {
 
     public static long submittedTriangles, fullDetailTriangles;
     public static int coarseDraws, detailedDraws;
+    static int candidates, cacheHits, rejected;
+    public static int rotorInstances, rotorCalls;
+    private static long standaloneBytes;
+
+    public static long residentBytes() {
+        return standaloneBytes + StaticMeshPage.allocated + sharedIndexQuadCapacity * 24L;
+    }
+
+    // 只缩短预取网格的保留带，始终覆盖候选区。
+    public static boolean memoryPressure() {
+        return residentBytes() >= (256L << 20);
+    }
 
     public static void beginFrame() {
         submittedTriangles = fullDetailTriangles = 0;
-        coarseDraws = detailedDraws = 0;
+        rotorInstances = rotorCalls = 0;
+        coarseDraws = detailedDraws = candidates = cacheHits = rejected = 0;
     }
 
     public int lastDrawLevel() { return this.lastDrawLevel; }
@@ -93,6 +106,7 @@ public final class DistantMesh {
         boundElementBuffer = sharedIndexBuffer;
         lodBuffer = indexed ? glCreateBuffers() : 0;
         coarseVbo = page == null && lod.vertices != null && lodBytes != 0 ? glCreateBuffers() : 0;
+        if (page == null) standaloneBytes += gpuByteSize();
         if (lodBytes == 0) return;
         int buffer = page != null ? vbo : indexed ? lodBuffer : coarseVbo;
         long offset = page == null ? 0 : (long) (baseVertex + quadCount * 4) * STRIDE;
@@ -169,10 +183,15 @@ public final class DistantMesh {
 
     // 静态网格仅在视图、位置和投影参数完全一致时复用结果。
     public boolean prepareAt(Viewport<?> viewport, double x, double y, double z) {
+        candidates++;
         var selection = viewport.lodSelection;
         boolean flat = me.cortex.voxy.client.config.VoxyConfig.CONFIG.earthCurveRatio < 50;
         if (flat && cachedSelection == selection && cachedRevision == selection.revision()
-                && cachedX == x && cachedY == y && cachedZ == z) return cachedLevel >= 0;
+                && cachedX == x && cachedY == y && cachedZ == z) {
+            cacheHits++;
+            if (cachedLevel < 0) rejected++;
+            return cachedLevel >= 0;
+        }
         cachedSelection = flat ? selection : null;
         cachedRevision = selection.revision();
         cachedX = x;
@@ -183,6 +202,7 @@ public final class DistantMesh {
         float dz = (float) (z - viewport.cameraZ);
         if (!DistantVisibility.testBox(viewport, dx + minX, dy + minY, dz + minZ,
                 dx + maxX, dy + maxY, dz + maxZ)) {
+            rejected++;
             cachedLevel = -1;
             return false;
         }
@@ -279,6 +299,44 @@ public final class DistantMesh {
         if (!skipSubpixel(viewport.lodSelection, transform, viewport.width, viewport.height)) draw(levelAt(viewport.lodSelection, x, y, z), 0);
     }
 
+    /** 仅合并同一叶轮网格和层级，矩阵沿用单次绘制的投影结果。 */
+    public static final class RotorBatch {
+        private static final int LIMIT = 32;
+        private final java.nio.FloatBuffer matrices = org.lwjgl.BufferUtils.createFloatBuffer(LIMIT * 16);
+        private DistantMesh mesh;
+        private int level, count;
+
+        public void submit(DistantMesh rotor, Viewport<?> view, Matrix4fc transform, double x, double y, double z) {
+            if (rotor.skipSubpixel(view.lodSelection, transform, view.width, view.height)) return;
+            int selected = rotor.levelAt(view.lodSelection, x, y, z);
+            if (mesh != rotor || level != selected || count == LIMIT) flush();
+            mesh = rotor;
+            level = selected;
+            transform.get(count++ * 16, matrices);
+        }
+
+        public void flush() {
+            if (count == 0) return;
+            rotorInstances += count;
+            rotorCalls++;
+            matrices.limit(count * 16);
+            if (count == 1) {
+                org.lwjgl.opengl.GL20C.glUniformMatrix4fv(0, false, matrices);
+                mesh.draw(level, 0);
+            } else {
+                org.lwjgl.opengl.GL20C.glUniformMatrix4fv(24, false, matrices);
+                mesh.draw(level, 0, count);
+            }
+            reset();
+        }
+
+        public void reset() {
+            matrices.clear();
+            mesh = null;
+            count = 0;
+        }
+    }
+
     private boolean skipSubpixel(NativeLodSelection selection, Matrix4fc transform, int width, int height) {
         if (DistantMeshLod.isSubpixel(transform, this.minX, this.minY, this.minZ,
                 this.maxX, this.maxY, this.maxZ, width, height,
@@ -291,13 +349,17 @@ public final class DistantMesh {
 
     /** 深度回放必须复用颜色阶段的级别和变形进度。 */
     public void draw(int level, float blend) {
+        draw(level, blend, 1);
+    }
+
+    private void draw(int level, float blend, int instances) {
         if (this.coarseVbo != 0) blend = 0;
         this.lastDrawLevel = level;
         this.lastDrawBlend = blend;
         float grid = level == 0 ? 0 : this.grids[level - 1];
         float next = level < this.grids.length ? this.grids[level] : grid;
         // 粗外壳已在烘焙时成形，颜色与深度回写必须绑定同一份顶点。
-        glUniform3f(6, this.coarseVbo == 0 ? grid : 0, this.coarseVbo == 0 ? next : 0, blend);
+        glUniform3f(6, this.coarseVbo == 0 ? grid : 0, this.coarseVbo == 0 ? next : 0, instances > 1 ? -2 : blend);
         if (this.coarseVbo != 0 && this.boundLevel != level) {
             glVertexArrayVertexBuffer(this.vao, 0, level == 0 ? this.vbo : this.coarseVbo,
                     level == 0 ? 0 : this.lodOffsets[level - 1], STRIDE);
@@ -310,7 +372,16 @@ public final class DistantMesh {
         }
         int count = recordDraw(level);
         glBindVertexArray(this.vao);
-        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, level == 0 || this.coarseVbo != 0 ? 0 : this.lodOffsets[level - 1]);
+        long offset = level == 0 || this.coarseVbo != 0 ? 0 : this.lodOffsets[level - 1];
+        if (instances == 1) {
+            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, offset);
+            return;
+        }
+        int extra = instances - 1;
+        submittedTriangles += (long) extra * (count / 3);
+        fullDetailTriangles += (long) extra * quadCount * 2;
+        if (level == 0) detailedDraws += extra; else coarseDraws += extra;
+        org.lwjgl.opengl.GL31C.glDrawElementsInstanced(GL_TRIANGLES, count, GL_UNSIGNED_INT, offset, instances);
     }
 
     public void free() {
@@ -318,6 +389,7 @@ public final class DistantMesh {
             page.release(baseVertex);
             return;
         }
+        standaloneBytes -= gpuByteSize();
         glDeleteVertexArrays(this.vao);
         glDeleteBuffers(this.vbo);
         if (this.lodBuffer != 0) glDeleteBuffers(this.lodBuffer);

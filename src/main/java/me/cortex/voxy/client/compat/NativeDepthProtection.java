@@ -48,6 +48,18 @@ public final class NativeDepthProtection {
     public static final class Candidates<T> {
         private final java.util.ArrayList<T> entries = new java.util.ArrayList<>();
         private int distance;
+        private int revision;
+        private boolean valid;
+
+        public boolean refresh(Batch batch, int revision) {
+            if (valid && revision == this.revision && !needsRefresh()
+                    && Math.abs(batch.camX - x) <= 32 && Math.abs(batch.camZ - z) <= 32) return false;
+            reset(batch.camX, batch.camZ, 32);
+            this.revision = revision;
+            valid = true;
+            return true;
+        }
+
         private double x, z, reach;
 
         public boolean needsRefresh() {
@@ -66,14 +78,14 @@ public final class NativeDepthProtection {
             if (Math.abs(sx * 16.0 + 8 - x) <= reach && Math.abs(sz * 16.0 + 8 - z) <= reach) entries.add(entry);
         }
 
-        public void clear() { entries.clear(); }
+        public void clear() { entries.clear(); valid = false; }
         public int size() { return entries.size(); }
         public T get(int index) { return entries.get(index); }
     }
 
     /** 静态模型和实体共用相机相对坐标，每批最多提交64个包围盒。 */
     public static final class Batch {
-        private final float[] boxes = new float[64 * 8];
+        private final java.nio.FloatBuffer boxes = org.lwjgl.BufferUtils.createFloatBuffer(64 * 8);
         private final float[] projection = new float[16];
         private final FrustumIntersection frustum = new FrustumIntersection();
         private double camX, camY, camZ, startSq, reach;
@@ -158,12 +170,12 @@ public final class NativeDepthProtection {
         private void add(double x, double y, double z, double hx, double hy, double hz) {
             if (!visible(x - hx, y - hy, z - hz, x + hx, y + hy, z + hz)) return;
             int i = count++ * 8;
-            boxes[i] = (float) x;
-            boxes[i + 1] = (float) y;
-            boxes[i + 2] = (float) z;
-            boxes[i + 4] = (float) hx;
-            boxes[i + 5] = (float) hy;
-            boxes[i + 6] = (float) hz;
+            boxes.put(i, (float) x);
+            boxes.put(i + 1, (float) y);
+            boxes.put(i + 2, (float) z);
+            boxes.put(i + 4, (float) hx);
+            boxes.put(i + 5, (float) hy);
+            boxes.put(i + 6, (float) hz);
             if (count == 64) flush();
         }
 
@@ -174,7 +186,8 @@ public final class NativeDepthProtection {
                 glUniformMatrix4fv(16, false, projection);
                 started = true;
             }
-            glUniform4fv(17, boxes);
+            glUniform4fv(17, boxes.limit(count * 8));
+            boxes.clear();
             FullscreenBlit.drawInstances(count);
             count = 0;
         }

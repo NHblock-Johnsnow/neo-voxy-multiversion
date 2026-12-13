@@ -25,6 +25,10 @@ import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import me.cortex.voxy.client.compat.NearbyBuckets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,7 +49,15 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     private final Map<UUID, Entity> live = new HashMap<>();
     private final Map<UUID, Entry> wires = new HashMap<>();
     private final Map<Class<?>, Reflection> reflections = new HashMap<>();
-    private net.minecraft.resources.ResourceLocation loadedDimension;
+    private ClientLevel loadedLevel;
+    private boolean storageLoaded;
+    private final Map<Long, ArrayList<Entry>> buckets = new HashMap<>();
+    private final ArrayList<Entry> spanning = new ArrayList<>();
+    private final ArrayList<Entry> nearby = new ArrayList<>();
+    private final LinkedHashSet<Entry> pending = new LinkedHashSet<>();
+    private final ConcurrentLinkedQueue<Entry> warmed = new ConcurrentLinkedQueue<>();
+    private Vec3 lastCamera = Vec3.ZERO;
+    private double lastRange = -1;
     private int tick;
     private boolean reflectionError;
 
@@ -82,35 +94,112 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         }
     }
 
-    private static final class Entry implements Runnable {
-        Source source;
+    private final class Entry implements Runnable {
+        final UUID id;
+        final Source source;
+        final double x0, y0, z0, x1, y1, z1;
+        final long key;
+        final boolean longSpan;
+        boolean nearby;
         DistantMesh mesh;
         float[] bounds;
-        long signature;
+        final long signature;
         long lastSavedMs;
         boolean savePending;
-        volatile boolean lightDirty;
+
         long lightRebuildAfterNanos;
 
-        Entry(Source source) {
+        Entry(UUID id, Source source, long signature) {
+            this.id = id;
             this.source = source;
-            this.signature = source.signature();
+            this.signature = signature;
+            double ax = Math.min(source.x1, source.x2), bx = Math.max(source.x1, source.x2);
+            double ay = Math.min(source.y1, source.y2), by = Math.max(source.y1, source.y2);
+            double az = Math.min(source.z1, source.z2), bz = Math.max(source.z1, source.z2);
+            if (source.shape == SHAPE_POLYLINE) {
+                var pts = source.points;
+                for (int i = 0; i < pts.length; i += 3) {
+                    ax = Math.min(ax, pts[i]); bx = Math.max(bx, pts[i]);
+                    ay = Math.min(ay, pts[i + 1]); by = Math.max(by, pts[i + 1]);
+                    az = Math.min(az, pts[i + 2]); bz = Math.max(bz, pts[i + 2]);
+                }
+            } else {
+                // 悬链线下垂量不会超过弧长，渲染时再按实际网格收紧。
+                ay -= source.length;
+            }
+            double pad = Math.max(.023, source.thickness);
+            x0 = ax - pad; y0 = ay - pad; z0 = az - pad;
+            x1 = bx + pad; y1 = by + pad; z1 = bz + pad;
+            longSpan = x1 - x0 > 256 || z1 - z0 > 256;
+            key = ((long) Math.floor((x0 + x1) / 256) << 32) ^ ((long) Math.floor((z0 + z1) / 256) & 0xffffffffL);
+        }
+
+        double distanceSq(double x, double y, double z) {
+            double dx = Math.max(0, Math.max(x0 - x, x - x1));
+            double dy = Math.max(0, Math.max(y0 - y, y - y1));
+            double dz = Math.max(0, Math.max(z0 - z, z - z1));
+            return dx * dx + dy * dy + dz * dz;
         }
 
         void close() {
             if (mesh != null) mesh.free();
             mesh = null;
+            bounds = null;
         }
 
         @Override
         public void run() {
-            this.lightDirty = true;
+            warmed.offer(this);
         }
     }
 
-    @SubscribeEvent
+    private void index(Entry entry) {
+        wires.put(entry.id, entry);
+        if (entry.longSpan) spanning.add(entry);
+        else buckets.computeIfAbsent(entry.key, k -> new ArrayList<>()).add(entry);
+        if (lastRange >= 0) consider(entry, lastCamera, lastRange + 64);
+    }
+
+    private void forget(Entry entry) {
+        var list = entry.longSpan ? spanning : buckets.get(entry.key);
+        list.remove(entry);
+        if (!entry.longSpan && list.isEmpty()) buckets.remove(entry.key);
+        if (entry.nearby) nearby.remove(entry);
+        entry.nearby = false;
+        pending.remove(entry);
+        entry.close();
+    }
+
+    private void consider(Entry entry, Vec3 cam, double range) {
+        if (entry.nearby || entry.distanceSq(cam.x, cam.y, cam.z) > range * range) return;
+        nearby.add(entry);
+        entry.nearby = true;
+        pending.add(entry);
+    }
+
+    private void refresh(Vec3 cam, double range) {
+        if (range == lastRange && cam.distanceToSqr(lastCamera) < 32 * 32) return;
+        lastCamera = cam;
+        lastRange = range;
+        double unload = range + 128;
+        nearby.removeIf(entry -> {
+            if (entry.distanceSq(cam.x, cam.y, cam.z) <= unload * unload) return false;
+            entry.nearby = false;
+            pending.remove(entry);
+            entry.close();
+            return true;
+        });
+        int radius = (int) Math.ceil((range + 64 + 128) / 128);
+        NearbyBuckets.forEach(buckets, (int) Math.floor(cam.x / 128), (int) Math.floor(cam.z / 128),
+                radius, list -> {
+                    for (Entry entry : list) consider(entry, cam, range + 64);
+                });
+        for (Entry entry : spanning) consider(entry, cam, range + 64);
+    }
+
+    @SubscribeEvent(priority = net.neoforged.bus.api.EventPriority.LOWEST)
     public void onEntityJoin(EntityJoinLevelEvent event) {
-        if (event.getLevel() instanceof ClientLevel && isWire(event.getEntity())) {
+        if (event.getLevel() == loadedLevel && isWire(event.getEntity())) {
             live.put(event.getEntity().getUUID(), event.getEntity());
         }
     }
@@ -119,15 +208,17 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     public void onEntityLeave(EntityLeaveLevelEvent event) {
         Entity entity = event.getEntity();
         if (!(event.getLevel() instanceof ClientLevel level) || !isWire(entity)) return;
-        capture(level, entity, true);
-        live.remove(entity.getUUID());
+        if (level != loadedLevel) return;
+        live.remove(entity.getUUID(), entity);
         var reason = entity.getRemovalReason();
         var player = Minecraft.getInstance().player;
         boolean removedNearby = player != null && entity.distanceToSqr(player) < 32.0 * 32.0;
         if (reason == Entity.RemovalReason.KILLED || (reason == Entity.RemovalReason.DISCARDED && removedNearby)) {
             Entry removed = wires.remove(entity.getUUID());
-            if (removed != null) removed.close();
+            if (removed != null) forget(removed);
             PowerGridWireStore.remove(storageFor(level), entity.getUUID());
+        } else {
+            capture(level, entity, true);
         }
         wireCount = wires.size();
     }
@@ -135,26 +226,42 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     @SubscribeEvent
     public void onClientTick(ClientTickEvent.Post event) {
         var mc = Minecraft.getInstance();
-        if (mc.level == null || !VoxyConfig.CONFIG.distantPowerGridWires) return;
+        var cfg = VoxyConfig.CONFIG;
+        if (mc.level == null || !cfg.distantPowerGridWires || !cfg.isRenderingEnabled()) {
+            if (!nearby.isEmpty()) releaseNearby();
+            if (loadedLevel != null && mc.level != loadedLevel) clear();
+            return;
+        }
         ensureDimension(mc.level);
+        refresh(mc.gameRenderer.getMainCamera().getPosition(), cfg.createRenderDistance(cfg.distantPowerGridWireMaxChunks));
         if ((++tick & 1) != 0) return;
         for (var iterator = live.values().iterator(); iterator.hasNext();) {
             Entity entity = iterator.next();
             if (entity.isRemoved()) iterator.remove();
             else capture(mc.level, entity, false);
         }
-        int baked = 0;
-        long nowNanos = System.nanoTime();
-        for (Entry entry : wires.values()) {
-            if (entry.lightDirty && nowNanos - entry.lightRebuildAfterNanos >= 0) {
-                entry.lightDirty = false;
-                entry.close();
+        for (Entry entry; (entry = warmed.poll()) != null;) {
+            if (entry.nearby) pending.add(entry);
+        }
+        long now = System.nanoTime();
+        int budget = 16;
+        for (int checks = Math.min(64, pending.size()); checks > 0 && budget > 0; checks--) {
+            Entry entry = pending.removeFirst();
+            if (now < entry.lightRebuildAfterNanos) {
+                pending.add(entry);
+                continue;
             }
-            if (entry.mesh == null) {
-                entry.mesh = bake(mc.level, entry.source, entry);
-                entry.lightRebuildAfterNanos = nowNanos + 500_000_000L;
-                if (++baked >= 16) break;
+            budget--;
+            var previousBounds = entry.bounds;
+            var next = bake(mc.level, entry.source, entry);
+            if (next != null) {
+                if (entry.mesh != null) entry.mesh.free();
+                entry.mesh = next;
+            } else {
+                entry.bounds = previousBounds;
+                pending.add(entry);
             }
+            entry.lightRebuildAfterNanos = now + (next == null ? 5_000_000_000L : 500_000_000L);
         }
         wireCount = wires.size();
     }
@@ -162,26 +269,26 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     @SubscribeEvent
     public void onLogout(ClientPlayerNetworkEvent.LoggingOut event) {
         var level = Minecraft.getInstance().level;
-        if (level != null) checkpoint(level);
+        if (level != null && level == loadedLevel) checkpoint(level);
         clear();
     }
 
     private void ensureDimension(ClientLevel level) {
-        var dimension = level.dimension().location();
-        if (dimension.equals(loadedDimension)) return;
-        clearMeshes();
-        live.clear();
-        wires.clear();
-        for (Entity entity : level.entitiesForRendering()) {
-            if (isWire(entity)) live.put(entity.getUUID(), entity);
+        if (level != loadedLevel) {
+            if (loadedLevel != null) checkpoint(loadedLevel);
+            clear();
+            loadedLevel = level;
+            for (Entity entity : level.entitiesForRendering()) {
+                if (isWire(entity)) live.put(entity.getUUID(), entity);
+            }
         }
-        loadedDimension = dimension;
+        if (storageLoaded) return;
         var storage = storageFor(level);
-        if (storage == null) {
-            loadedDimension = null;
-            return;
+        if (storage == null) return;
+        for (var stored : PowerGridWireStore.loadAll(storage)) {
+            if (!wires.containsKey(stored.id())) index(new Entry(stored.id(), stored.source(), stored.source().signature()));
         }
-        for (var stored : PowerGridWireStore.loadAll(storage)) wires.put(stored.id(), new Entry(stored.source()));
+        storageLoaded = true;
     }
 
     private void capture(ClientLevel level, Entity entity, boolean forceSave) {
@@ -199,18 +306,16 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
             UUID id = entity.getUUID();
             Entry entry = wires.get(id);
             long signature = source.signature();
-            if (entry == null) {
-                entry = new Entry(source);
-                wires.put(id, entry);
-                forceSave = true;
-            } else if (entry.signature != signature) {
-                entry.close();
-                entry.source = source;
-                entry.signature = signature;
+            if (entry == null || entry.signature != signature) {
+                long lastSave = entry == null ? 0 : entry.lastSavedMs;
+                if (entry != null) forget(entry);
+                entry = new Entry(id, source, signature);
+                entry.lastSavedMs = lastSave;
                 entry.savePending = true;
+                index(entry);
             }
             long now = System.currentTimeMillis();
-            if (forceSave || (entry.savePending && now - entry.lastSavedMs >= SAVE_INTERVAL_MS)) {
+            if (entry.savePending && (forceSave || now - entry.lastSavedMs >= SAVE_INTERVAL_MS)) {
                 entry.savePending = !PowerGridWireStore.save(storageFor(level), id, source);
                 entry.lastSavedMs = now;
             }
@@ -225,7 +330,7 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     @Override
     public void collectNativeDepth(NativeDepthProtection.Batch batch) {
         var level = Minecraft.getInstance().level;
-        if (!VoxyConfig.CONFIG.distantPowerGridWires || level == null || !level.dimension().location().equals(loadedDimension)) return;
+        if (!VoxyConfig.CONFIG.distantPowerGridWires || level == null || level != loadedLevel) return;
         for (var id : live.keySet()) {
             var entry = wires.get(id);
             if (entry == null || entry.mesh == null) continue;
@@ -239,7 +344,7 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         lastFrameDrawn = 0;
         var cfg = VoxyConfig.CONFIG;
         var mc = Minecraft.getInstance();
-        if (mc.level == null || !cfg.isRenderingEnabled() || !cfg.distantPowerGridWires || wires.isEmpty()) return;
+        if (mc.level == null || mc.level != loadedLevel || !cfg.isRenderingEnabled() || !cfg.distantPowerGridWires || wires.isEmpty()) return;
         double max = cfg.createRenderDistance(cfg.distantPowerGridWireMaxChunks);
         double maxSq = max * max;
         pipeline.setupAndBindOpaque(viewport);
@@ -247,14 +352,12 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         boolean curved = false;
         int drawn = 0;
         try {
-            for (var mapEntry : wires.entrySet()) {
-                if (live.containsKey(mapEntry.getKey())) continue;
-                Entry entry = mapEntry.getValue();
-                if (entry.mesh == null) continue;
+            for (int i = 0; i < nearby.size(); i++) {
+                Entry entry = nearby.get(i);
+                if (entry.mesh == null || live.containsKey(entry.id)) continue;
+                if (entry.distanceSq(viewport.cameraX, viewport.cameraY, viewport.cameraZ) > maxSq) continue;
                 Source s = entry.source;
                 double ox = (s.x1 + s.x2) * 0.5, oy = s.y1, oz = (s.z1 + s.z2) * 0.5;
-                double dx = ox - viewport.cameraX, dy = oy - viewport.cameraY, dz = oz - viewport.cameraZ;
-                if (dx * dx + dy * dy + dz * dz > maxSq) continue;
                 var mesh = entry.mesh;
                 if (!mesh.prepareAt(viewport, ox, oy, oz)) continue;
                 if (!active) {
@@ -385,21 +488,35 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
 
     @Override
     public void onResourceReload() {
-        this.clearMeshes();
+        releaseNearby();
     }
 
-    private void clearMeshes() {
-        for (Entry entry : wires.values()) entry.close();
+    private void releaseNearby() {
+        for (Entry entry : nearby) {
+            entry.nearby = false;
+            entry.close();
+        }
+        nearby.clear();
+        pending.clear();
+        warmed.clear();
+        lastRange = -1;
     }
 
     private void checkpoint(ClientLevel level) {
         var storage = storageFor(level);
-        for (var entry : wires.entrySet()) PowerGridWireStore.save(storage, entry.getKey(), entry.getValue().source);
+        for (Entry entry : wires.values()) if (entry.savePending) PowerGridWireStore.save(storage, entry.id, entry.source);
     }
 
     private void clear() {
-        clearMeshes();
-        wires.clear(); live.clear(); loadedDimension = null; reflections.clear(); reflectionError = false;
+        releaseNearby();
+        buckets.clear();
+        spanning.clear();
+        wires.clear();
+        live.clear();
+        loadedLevel = null;
+        storageLoaded = false;
+        reflections.clear();
+        reflectionError = false;
         wireCount = 0; lastFrameDrawn = 0;
     }
 

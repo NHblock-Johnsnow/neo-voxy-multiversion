@@ -25,6 +25,8 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
 
 public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     public static volatile int lastFrameSectionsDrawn;
+    private final NativeDepthProtection.Candidates<KineticSnapshots.Bucket> nativeCandidates =
+            new NativeDepthProtection.Candidates<>();
 
     //Snapshot maintenance runs on the client tick, not in the render hook: capture and rebake upload
     //GL buffers, which mid-pipeline would clobber the LOD buffer setup.
@@ -32,6 +34,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     public void onClientTick(net.neoforged.neoforge.client.event.ClientTickEvent.Post event) {
         long t = me.cortex.voxy.commonImpl.VoxyProfile.begin();
         KineticSnapshots.tick(Minecraft.getInstance());
+        if (KineticSnapshots.sections().isEmpty()) nativeCandidates.clear();
         SectionReingestQueue.tick(Minecraft.getInstance());
         me.cortex.voxy.commonImpl.VoxyProfile.end("tick/kineticSnapshots", t);
     }
@@ -48,6 +51,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
 
     @net.neoforged.bus.api.SubscribeEvent
     public void onLogout(net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        nativeCandidates.clear();
         KineticSnapshots.clearAll();
         SectionReingestQueue.clear();
     }
@@ -60,10 +64,16 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     @Override
     public void collectNativeDepth(NativeDepthProtection.Batch batch) {
         if (!VoxyConfig.CONFIG.distantKinetics) return;
-        for (var entry : it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterable(KineticSnapshots.sections())) {
-            long key = entry.getLongKey();
+        if (nativeCandidates.refresh(batch, KineticSnapshots.sectionRevision)) {
+            for (var bucket : KineticSnapshots.sections().values()) {
+                nativeCandidates.offer(bucket, BlockPos.getX(bucket.key), BlockPos.getZ(bucket.key));
+            }
+        }
+        for (int i = 0; i < nativeCandidates.size(); i++) {
+            var bucket = nativeCandidates.get(i);
+            long key = bucket.key;
             if (!batch.section(BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key))) continue;
-            for (var pos : entry.getValue().geoms.keySet()) {
+            for (var pos : bucket.geoms.keySet()) {
                 batch.world(pos.getX() + .5, pos.getY() + .5, pos.getZ() + .5, .5, .5, .5);
             }
         }
@@ -100,13 +110,12 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         boolean curved = false;
         int drawn = 0;
         try {
-            for (var entry : sections.long2ObjectEntrySet()) {
-                var bucket = entry.getValue();
+            for (var bucket : sections.values()) {
                 var mesh = bucket.mesh;
                 if (mesh == null) {
                     continue;
                 }
-                long key = entry.getLongKey();
+                long key = bucket.key;
                 double ox = (BlockPos.getX(key) << 4), oy = (BlockPos.getY(key) << 4), oz = (BlockPos.getZ(key) << 4);
                 double dx = ox + 8 - camX, dy = oy + 8 - camY, dz = oz + 8 - camZ;
                 double distSq = dx * dx + dy * dy + dz * dz;

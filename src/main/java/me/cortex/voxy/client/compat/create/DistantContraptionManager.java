@@ -90,14 +90,82 @@ public final class DistantContraptionManager {
     //Diagnostics for /voxy debug trains
     public static volatile int snapshotCount;
 
+    private static final java.util.Set<UUID> seenThisTick = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
+    private static final LiveIndex liveBodies = new LiveIndex(32);
+    private static final LiveIndex liveRails = new LiveIndex(1);
+
+    // 小集合直接比较，首次查询大量构装体时才建索引。
+    private static final class LiveIndex {
+        final int cell;
+        final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap heads = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+        double[] data = new double[64];
+        int[] next = new int[16];
+        int size;
+        double largest;
+        boolean indexed;
+
+        LiveIndex(int cell) { this.cell = cell; }
+
+        void reset() {
+            size = 0;
+            largest = 0;
+            indexed = false;
+        }
+
+        void add(double x, double y, double z, double radius) {
+            if (size * 4 == data.length) data = java.util.Arrays.copyOf(data, data.length * 2);
+            int i = size++ * 4;
+            data[i] = x;
+            data[i + 1] = y;
+            data[i + 2] = z;
+            data[i + 3] = radius;
+            largest = Math.max(largest, radius);
+        }
+
+        boolean matches(double x, double y, double z, double radius) {
+            double reach = cell == 1 ? 0.5 : largest + radius;
+            if (size <= 16 || reach > cell * 2) {
+                for (int i = 0; i < size; i++) if (hit(i * 4, x, y, z, radius)) return true;
+                return false;
+            }
+            if (!indexed) {
+                heads.clear();
+                if (next.length < size) next = new int[data.length / 4];
+                for (int i = 0; i < size; i++) {
+                    next[i] = heads.put(key(bin(data[i * 4]), bin(data[i * 4 + 2])), i + 1);
+                }
+                indexed = true;
+            }
+            int endX = bin(x + reach), endZ = bin(z + reach);
+            for (int a = bin(x - reach); a <= endX; a++) {
+                for (int b = bin(z - reach); b <= endZ; b++) {
+                    for (int n = heads.get(key(a, b)); n != 0; n = next[n - 1]) {
+                        if (hit((n - 1) * 4, x, y, z, radius)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private int bin(double x) { return (int) Math.floor(x / cell); }
+        private static long key(int a, int b) { return (long) a << 32 | (b & 0xffffffffL); }
+
+        private boolean hit(int i, double x, double y, double z, double radius) {
+            double dx = x - data[i], dy = y - data[i + 1], dz = z - data[i + 2];
+            if (cell == 1) return dy == 0 && Math.abs(dx) < 0.5 && Math.abs(dz) < 0.5;
+            double touch = radius + data[i + 3];
+            return dx * dx + dy * dy + dz * dz < touch * touch;
+        }
+    }
+
     private static boolean updating;
     private static long snapshotGeneration;
 
-    public static void update(ClientLevel level, double camX, double camY, double camZ, double maxDist) {
+    public static void update(ClientLevel level, List<AbstractContraptionEntity> entities, double camX, double camY, double camZ, double maxDist) {
         if (updating) return;
         updating = true;
         try {
-            updateSnapshots(level, camX, camY, camZ, maxDist);
+            updateSnapshots(level, entities, camX, camY, camZ, maxDist);
         } finally {
             updating = false;
         }
@@ -108,7 +176,7 @@ public final class DistantContraptionManager {
                 && VoxyConfig.CONFIG.isRenderingEnabled() && VoxyConfig.CONFIG.distantContraptions;
     }
 
-    private static void updateSnapshots(ClientLevel level, double camX, double camY, double camZ, double maxDist) {
+    private static void updateSnapshots(ClientLevel level, List<AbstractContraptionEntity> entities, double camX, double camY, double camZ, double maxDist) {
         if (!VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantContraptions) {
             if (!SNAPSHOTS.isEmpty() || loadedLevel != null) {
                 clearAll();
@@ -124,13 +192,12 @@ public final class DistantContraptionManager {
 
         // 活跃网格与历史恢复共享预算；首次形状和姿态先保留，避免卸载丢失。
         int bakes = 0;
-        var seenThisTick = new java.util.HashSet<UUID>();
-        var liveBodies = new ArrayList<double[]>();
-        var liveRails = new ArrayList<double[]>();
-        for (var entity : level.entitiesForRendering()) {
-            if (!(entity instanceof AbstractContraptionEntity ce)) {
-                continue;
-            }
+        seenThisTick.clear();
+        liveBodies.reset();
+        liveRails.reset();
+        for (int i = 0; i < entities.size(); i++) {
+            var ce = entities.get(i);
+            if (ce.isRemoved() || ce.level() != level) continue;
             seenThisTick.add(ce.getUUID());
             observeRestore(ce.getUUID());
             if (ce instanceof CarriageContraptionEntity) {
@@ -185,8 +252,8 @@ public final class DistantContraptionManager {
                 snap.dim = dimId;
                 snap.lastSeenMs = now;
                 snap.entityId = ce.getId();
-                recordRail(ce, snap, liveRails);
-                liveBodies.add(new double[]{ce.getX(), ce.getY(), ce.getZ(), snap.boundRadius});
+                recordRail(ce, snap);
+                liveBodies.add(ce.getX(), ce.getY(), ce.getZ(), snap.boundRadius);
                 continue;
             }
             trackMotion(ce, snap, now);
@@ -198,8 +265,8 @@ public final class DistantContraptionManager {
                     (int) Math.floor(ce.getX()), (int) Math.floor(ce.getY()), (int) Math.floor(ce.getZ()));
             snap.lastSeenMs = now;
             snap.entityId = ce.getId();
-            recordRail(ce, snap, liveRails);
-            liveBodies.add(new double[]{ce.getX(), ce.getY(), ce.getZ(), snap.boundRadius});
+            recordRail(ce, snap);
+            liveBodies.add(ce.getX(), ce.getY(), ce.getZ(), snap.boundRadius);
         }
 
         var storage = storageFor(level);
@@ -215,32 +282,15 @@ public final class DistantContraptionManager {
             }
         }
 
-        if (!liveBodies.isEmpty() || !liveRails.isEmpty()) {
+        if (liveBodies.size != 0) {
             for (var entry : SNAPSHOTS.entrySet()) {
                 var s = entry.getValue();
                 if (seenThisTick.contains(entry.getKey()) || !dimId.equals(s.dim)
                         || now - s.lastSeenMs < 2000) {
                     continue;
                 }
-                boolean superseded = false;
-                for (double[] body : liveBodies) {
-                    double ox = s.x - body[0], oy = s.y - body[1], oz = s.z - body[2];
-                    double touch = s.boundRadius + body[3];
-                    if (ox * ox + oy * oy + oz * oz < touch * touch) {
-                        superseded = true;
-                        break;
-                    }
-                }
-                if (!superseded && s.movedWhileSeen && s.railAxis >= 0) {
-                    for (double[] rail : liveRails) {
-                        if ((int) rail[0] == s.railAxis && Math.abs(rail[1] - s.railU) < 0.5
-                                && Math.abs(rail[2] - s.railV) < 0.5) {
-                            superseded = true;
-                            break;
-                        }
-                    }
-                }
-                if (superseded) {
+                if (liveBodies.matches(s.x, s.y, s.z, s.boundRadius)
+                        || (s.movedWhileSeen && s.railAxis >= 0 && liveRails.matches(s.railU, s.railAxis, s.railV, 0))) {
                     removeDead(entry.getKey());
                 }
             }
@@ -414,7 +464,7 @@ public final class DistantContraptionManager {
         snap.movedWhileSeen = mx * mx + my * my + mz * mz > 1.0e-9;
     }
 
-    private static void recordRail(AbstractContraptionEntity ce, Snapshot snap, List<double[]> liveRails) {
+    private static void recordRail(AbstractContraptionEntity ce, Snapshot snap) {
         if (!(ce instanceof com.simibubi.create.content.contraptions.gantry.GantryContraptionEntity)) {
             return;
         }
@@ -428,7 +478,7 @@ public final class DistantContraptionManager {
         snap.railAxis = axis.ordinal();
         snap.railU = u;
         snap.railV = v;
-        liveRails.add(new double[]{axis.ordinal(), u, v});
+        liveRails.add(u, axis.ordinal(), v, 0);
     }
 
     //ModelData serves the live bake; renderNbt preserves copycat materials across reloads.

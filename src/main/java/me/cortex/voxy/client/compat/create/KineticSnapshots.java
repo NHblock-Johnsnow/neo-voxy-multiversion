@@ -24,13 +24,12 @@ public final class KineticSnapshots {
 
     private record FailedCapture(net.minecraft.world.level.block.state.BlockState state,
                                  int light, long retryAfterTick) {}
-    private static boolean countsDirty;
-    private static boolean meshesDirty;
-    private static boolean gpuBytesDirty;
+    static int sectionRevision;
+    private static boolean pruneNeeded;
+    private static double pruneX, pruneY, pruneZ, pruneRange;
     private static long residentGpuBytes;
     private static final int REBAKES_PER_TICK = 4;
-    private static final it.unimi.dsi.fastutil.longs.LongOpenHashSet PRIORITY_REBAKE =
-            new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    private static final java.util.LinkedHashSet<Bucket> REBAKE = new java.util.LinkedHashSet<>();
 
     record Snap(net.minecraft.world.level.block.state.BlockState state,
                 net.minecraft.core.Direction.Axis axis, float angleRad, int sky, int block,
@@ -61,19 +60,55 @@ public final class KineticSnapshots {
         boolean dirty;
         long retryAfterTick;
 
+        int visible;
+
+        final long key;
+
+        Bucket(long key) {
+            this.key = key;
+            pruneNeeded = true;
+            sectionRevision++;
+        }
+
+        Snap put(BlockPos pos, Snap snap) {
+            Snap old = geoms.put(pos, snap);
+            adjust((snap.hollow() ? 0 : 1) - (old == null || old.hollow() ? 0 : 1));
+            return old;
+        }
+
+        Snap remove(BlockPos pos) {
+            Snap old = geoms.remove(pos);
+            if (old != null && !old.hollow()) adjust(-1);
+            if (geoms.isEmpty()) pruneNeeded = true;
+            return old;
+        }
+
+        void adjust(int delta) {
+            if (delta == 0) return;
+            visible += delta;
+            snapshotCount += delta;
+        }
+
+        void dispose() {
+            sectionRevision++;
+            REBAKE.remove(this);
+            snapshotCount -= visible;
+            close();
+        }
+
         void markDirty() {
-            this.dirty = true;
-            meshesDirty = true;
+            if (dirty) return;
+            dirty = true;
+            REBAKE.add(this);
         }
 
         void close() {
             if (this.mesh != null) {
-                gpuBytesDirty = true;
+                residentGpuBytes -= this.mesh.gpuByteSize();
                 this.mesh.free();
                 this.mesh = null;
             }
             this.meshPositions = java.util.Set.of();
-            countsDirty = true;
         }
     }
 
@@ -120,17 +155,14 @@ public final class KineticSnapshots {
     }
 
     private static int hollowIn(Bucket bucket) {
-        int n = 0;
-        for (Snap s : bucket.geoms.values()) {
-            if (s.hollow()) n++;
-        }
-        return n;
+        return bucket.geoms.size() - bucket.visible;
     }
 
     public static String debugDump(double camX, double camY, double camZ) {
         var sb = new StringBuilder();
         sb.append("sections=").append(SECTIONS.size())
                 .append(" snapshots=").append(snapshotCount)
+                .append(" rebakeQ=").append(REBAKE.size())
                 .append(" capQ=").append(CAPTURE_QUEUE.size())
                 .append(" remQ=").append(REMOVE_QUEUE.size())
                 .append(" sweepCursor=").append(sweepCursor)
@@ -158,7 +190,7 @@ public final class KineticSnapshots {
             sb.append("\n  section(").append(BlockPos.getX(key) << 4).append(',')
                     .append(BlockPos.getY(key) << 4).append(',').append(BlockPos.getZ(key) << 4)
                     .append(") dist=").append((int) dist)
-                    .append(" entries=").append(bucket.geoms.size() - hollowIn(bucket))
+                    .append(" entries=").append(bucket.visible)
                     .append(hollowIn(bucket) > 0 ? "+" + hollowIn(bucket) + "skip" : "")
                     .append(" mesh=").append(bucket.mesh != null ? "yes" : "NULL")
                     .append(" dirty=").append(bucket.dirty);
@@ -230,22 +262,11 @@ public final class KineticSnapshots {
         if (budget <= 0) {
             return;
         }
-        if (gpuBytesDirty) {
-            long resident = 0;
-            for (var bucket : SECTIONS.values()) {
-                if (bucket.mesh != null) {
-                    resident += bucket.mesh.gpuByteSize();
-                }
-            }
-            residentGpuBytes = resident;
-            gpuBytesDirty = false;
-        }
-        long resident = residentGpuBytes;
-        if (resident <= budget) return;
+        if (residentGpuBytes <= budget) return;
         var candidates = new java.util.ArrayList<GpuEviction>();
-        for (var entry : SECTIONS.long2ObjectEntrySet()) {
-            if (entry.getValue().mesh == null) continue;
-            long key = entry.getLongKey();
+        for (var bucket : SECTIONS.values()) {
+            if (bucket.mesh == null) continue;
+            long key = bucket.key;
             double dx = ((BlockPos.getX(key) << 4) + 8) - camX;
             double dy = ((BlockPos.getY(key) << 4) + 8) - camY;
             double dz = ((BlockPos.getZ(key) << 4) + 8) - camZ;
@@ -256,18 +277,15 @@ public final class KineticSnapshots {
         candidates.sort(java.util.Comparator.comparingDouble(GpuEviction::distanceSquared).reversed());
         long target = (budget * 9L) / 10L;
         for (var candidate : candidates) {
-            if (resident <= target) break;
+            if (residentGpuBytes <= target) break;
             var bucket = SECTIONS.remove(candidate.sectionKey);
             if (bucket == null) continue;
-            resident -= bucket.mesh == null ? 0 : bucket.mesh.gpuByteSize();
             for (BlockPos snapPos : bucket.geoms.keySet()) {
                 BEARING_POSITIONS.remove(snapPos);
             }
-            bucket.close();
+            bucket.dispose();
             me.cortex.voxy.commonImpl.PerfStats.kineticSnapshotEvicted.increment();
         }
-        residentGpuBytes = resident;
-        gpuBytesDirty = false;
     }
 
     public static it.unimi.dsi.fastutil.longs.Long2ObjectMap<Bucket> sections() {
@@ -281,17 +299,15 @@ public final class KineticSnapshots {
             bucket.close();
         }
         SECTIONS.clear();
+        sectionRevision++;
         CAPTURE_QUEUE.clear();
         REMOVE_QUEUE.clear();
         BEARING_POSITIONS.clear();
         ANCHOR_RECAPTURED.clear();
-        PRIORITY_REBAKE.clear();
+        REBAKE.clear();
         KineticCull.cachedReachSq = -1;
         sectionCount = 0;
         snapshotCount = 0;
-        countsDirty = false;
-        meshesDirty = false;
-        gpuBytesDirty = false;
         residentGpuBytes = 0;
     }
 
@@ -313,7 +329,8 @@ public final class KineticSnapshots {
         if (level == null) return;
         var cfg = VoxyConfig.CONFIG;
         if (!cfg.isRenderingEnabled() || !cfg.distantKinetics) {
-            clearAll();
+            if (dim != null || !SECTIONS.isEmpty() || CAPTURE_QUEUE.size() != 0 || REMOVE_QUEUE.size() != 0) clearAll();
+            dim = null;
             return;
         }
         var levelDim = level.dimension().location();
@@ -325,12 +342,11 @@ public final class KineticSnapshots {
         BlockPos pos;
         while ((pos = REMOVE_QUEUE.poll()) != null) {
             Bucket bucket = SECTIONS.get(sectionKey(pos));
-            Snap removed = bucket == null ? null : bucket.geoms.remove(pos);
+            Snap removed = bucket == null ? null : bucket.remove(pos);
             if (bucket != null) bucket.invalidated.remove(pos);
             if (removed != null && !removed.hollow()) {
-                countsDirty = true;
                 bucket.markDirty();
-                PRIORITY_REBAKE.add(sectionKey(pos));
+                REBAKE.addFirst(bucket);
             }
             BEARING_POSITIONS.remove(pos);
         }
@@ -340,7 +356,7 @@ public final class KineticSnapshots {
         double reachSq = reach * reach;
         KineticCull.cachedReachSq = reachSq;
         captureBudget = CAPTURES_PER_TICK;
-        while (captureBudget > 16 && (pos = CAPTURE_QUEUE.poll()) != null) {
+        for (int checks = 256; checks > 0 && captureBudget > 16 && (pos = CAPTURE_QUEUE.poll()) != null; checks--) {
             if (pos.distToCenterSqr(cam.x, cam.y, cam.z) < reachSq) continue;
             if (loadedBlockEntity(level, pos) instanceof KineticBlockEntity be) {
                 if (hasCurrentSnap(level, pos, be.getBlockState())) continue;
@@ -351,35 +367,25 @@ public final class KineticSnapshots {
         sweep(mc, level, cam.x, cam.y, cam.z, reachSq);
         rebakeDirty();
         double maxDist = cfg.createRenderDistance(cfg.distantKineticMaxChunks) + 32.0;
-        pruneSections(cam.x, cam.y, cam.z, maxDist * maxDist);
+        double dx = cam.x - pruneX, dy = cam.y - pruneY, dz = cam.z - pruneZ;
+        if (pruneNeeded || pruneRange != maxDist || dx * dx + dy * dy + dz * dz >= 256) {
+            pruneNeeded = false;
+            pruneRange = maxDist;
+            pruneX = cam.x;
+            pruneY = cam.y;
+            pruneZ = cam.z;
+            pruneSections(cam.x, cam.y, cam.z, maxDist * maxDist);
+        }
         enforceGpuBudget(cam.x, cam.y, cam.z);
         sectionCount = SECTIONS.size();
-        updateSnapshotCount();
     }
 
     private static void rebakeDirty() {
         int rebaked = 0;
-        var prio = PRIORITY_REBAKE.iterator();
-        while (prio.hasNext() && rebaked < REBAKES_PER_TICK) {
-            Bucket bucket = SECTIONS.get(prio.nextLong());
-            prio.remove();
-            if (bucket != null && bucket.dirty && maintenanceTick >= bucket.retryAfterTick) {
-                bucket.dirty = false;
-                rebake(bucket);
-                rebaked++;
-            }
-        }
-        if (!meshesDirty || rebaked >= REBAKES_PER_TICK) return;
-        // 稳定时跳过重建搜索；退避或额度用尽时保留下次搜索。
-        meshesDirty = false;
-        for (Bucket bucket : SECTIONS.values()) {
-            if (rebaked >= REBAKES_PER_TICK) {
-                meshesDirty = true;
-                break;
-            }
-            if (!bucket.dirty) continue;
+        for (int left = Math.min(64, REBAKE.size()); left > 0 && rebaked < REBAKES_PER_TICK; left--) {
+            Bucket bucket = REBAKE.removeFirst();
             if (maintenanceTick < bucket.retryAfterTick) {
-                meshesDirty = true;
+                REBAKE.add(bucket);
                 continue;
             }
             bucket.dirty = false;
@@ -393,7 +399,7 @@ public final class KineticSnapshots {
             Bucket bucket = entry.getValue();
             // 空桶先释放，避免旧网格占用预算而误逐出有效快照。
             if (bucket.geoms.isEmpty()) {
-                bucket.close();
+                bucket.dispose();
                 return true;
             }
             long key = entry.getLongKey();
@@ -402,22 +408,10 @@ public final class KineticSnapshots {
             double dz = (BlockPos.getZ(key) << 4) + 8 - camZ;
             if (dx * dx + dy * dy + dz * dz <= maxDistSq) return false;
             for (BlockPos snapPos : bucket.geoms.keySet()) BEARING_POSITIONS.remove(snapPos);
-            bucket.close();
+            bucket.dispose();
             me.cortex.voxy.commonImpl.PerfStats.kineticSnapshotEvicted.increment();
             return true;
         });
-    }
-
-    private static void updateSnapshotCount() {
-        if (!countsDirty) return;
-        int count = 0;
-        for (Bucket bucket : SECTIONS.values()) {
-            for (Snap snap : bucket.geoms.values()) {
-                if (!snap.hollow()) count++;
-            }
-        }
-        snapshotCount = count;
-        countsDirty = false;
     }
 
     private static int sweepCursor;
@@ -448,22 +442,24 @@ public final class KineticSnapshots {
                         continue;
                     }
                     boolean wasDirty = bucket.dirty;
-                    bucket.geoms.keySet().removeIf(snapPos -> {
+                    bucket.geoms.entrySet().removeIf(entry -> {
+                        BlockPos snapPos = entry.getKey();
                         if ((snapPos.getX() >> 4) != cx || (snapPos.getZ() >> 4) != cz) {
                             return false;
                         }
                         if (levelChunk.getBlockEntities().get(snapPos) instanceof KineticBlockEntity) {
                             return false;
                         }
+                        if (!entry.getValue().hollow()) bucket.adjust(-1);
+                        pruneNeeded = true;
                         bucket.markDirty();
-                        countsDirty = true;
                         bucket.invalidated.remove(snapPos);
                         BEARING_POSITIONS.remove(snapPos);
                         return true;
                     });
                     //A ghost dropped here floats over loaded terrain until the rebake lands
                     if (bucket.dirty && !wasDirty) {
-                        PRIORITY_REBAKE.add(bucketKey);
+                        REBAKE.addFirst(bucket);
                     }
                 }
             }
@@ -480,13 +476,12 @@ public final class KineticSnapshots {
                 if (distSq <= reachSq || chunkIsShipBorne) {
                     if (distSq <= innerSq) {
                         Bucket bucket = SECTIONS.get(sectionKey(bePos));
-                        Snap removed = bucket == null ? null : bucket.geoms.remove(bePos);
+                        Snap removed = bucket == null ? null : bucket.remove(bePos);
                         if (bucket != null) bucket.invalidated.remove(bePos);
                         if (removed != null) {
-                            countsDirty = true;
                             if (!removed.hollow()) {
                                 bucket.markDirty();
-                                PRIORITY_REBAKE.add(sectionKey(bePos));
+                                REBAKE.addFirst(bucket);
                             }
                             BEARING_POSITIONS.remove(bePos);
                         }
@@ -694,11 +689,10 @@ public final class KineticSnapshots {
             FAILED_CAPTURES.remove(be);
             if (generic == null && !bakeJson && shaftHalfFacing == null && bearingFacing == null
                     && chains == null && bnbChain == null && !gantryCarriage) {
-                Bucket bucket = SECTIONS.computeIfAbsent(sectionKey(pos), k -> new Bucket());
-                Snap prior = bucket.geoms.put(pos.immutable(),
+                Bucket bucket = SECTIONS.computeIfAbsent(sectionKey(pos), Bucket::new);
+                Snap prior = bucket.put(pos.immutable(),
                         new Snap(state, null, 0.0f, 0, 0, false, null, null, 0.0f, false, null, null, null, null, false));
                 bucket.invalidated.remove(pos);
-                countsDirty = true;
                 if (prior != null && !prior.hollow()) {
                     bucket.markDirty(); //the old state had geometry; rebuild the mesh without it
                 }
@@ -716,13 +710,12 @@ public final class KineticSnapshots {
                     : 0.0f;
             KineticAtlasUvs.remember(generic);
             KineticAtlasUvs.remember(bnbChain);
-            Bucket bucket = SECTIONS.computeIfAbsent(sectionKey(pos), k -> new Bucket());
-            bucket.geoms.put(pos.immutable(), new Snap(state, axis, angle,
+            Bucket bucket = SECTIONS.computeIfAbsent(sectionKey(pos), Bucket::new);
+            bucket.put(pos.immutable(), new Snap(state, axis, angle,
                     skyLight, blockLight,
                     bakeJson, shaftHalfFacing, bearingFacing, bearingTopAngle, woodenTop, chains, bnbChain, bnbLights, generic,
                     gantryCarriage));
             bucket.invalidated.remove(pos);
-            countsDirty = true;
             bucket.markDirty();
             if (bearingFacing != null) {
                 BEARING_POSITIONS.add(pos.immutable());
@@ -1011,7 +1004,8 @@ public final class KineticSnapshots {
             DistantMesh replacement = builder.buildStatic();
             DistantMesh previous = bucket.mesh;
             bucket.mesh = replacement;
-            gpuBytesDirty = true;
+            residentGpuBytes += (replacement == null ? 0 : replacement.gpuByteSize())
+                    - (previous == null ? 0 : previous.gpuByteSize());
             bucket.meshPositions = meshPositions;
             bucket.retryAfterTick = 0;
             if (previous != null) previous.free();

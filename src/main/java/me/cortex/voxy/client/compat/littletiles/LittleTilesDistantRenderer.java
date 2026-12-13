@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.compat.littletiles;
 
+import me.cortex.voxy.client.compat.MeshUploadBudget;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
 import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.AuxiliaryTableLoader;
@@ -154,7 +155,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             return;
         }
         refreshCandidates(camera.x, camera.y, camera.z, maxDistance);
-        uploadCompleted(camera.x, camera.y, camera.z, prefetchDistanceSq);
+        uploadCompleted(event, camera.x, camera.y, camera.z, prefetchDistanceSq);
         scheduleBakes(camera.x, camera.y, camera.z, prefetchDistanceSq);
     }
 
@@ -456,7 +457,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             }
         });
 
-        double farSq = (maxDistance + BUCKET_BLOCKS * 2.0) * (maxDistance + BUCKET_BLOCKS * 2.0);
+        double farSq = DistantMesh.memoryPressure() ? maxDistanceSq : (maxDistance + BUCKET_BLOCKS * 2.0) * (maxDistance + BUCKET_BLOCKS * 2.0);
         // resident 独立于可见候选，缓慢穿过保留带后仍能回收。
         for (var iterator = this.residentMeshes.iterator(); iterator.hasNext();) {
             Entry entry = iterator.next();
@@ -521,10 +522,10 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         }
     }
 
-    private void uploadCompleted(double cameraX, double cameraY, double cameraZ, double maxDistanceSq) {
+    private void uploadCompleted(ClientTickEvent.Post event, double cameraX, double cameraY, double cameraZ, double maxDistanceSq) {
         int uploaded = 0;
         BakeResult result;
-        while (uploaded < MAX_UPLOADS_PER_TICK && (result = this.completedBakes.poll()) != null) {
+        while (uploaded < MAX_UPLOADS_PER_TICK && MeshUploadBudget.allow(event, uploaded) && (result = this.completedBakes.poll()) != null) {
             this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
             this.baking.remove(result.key);
             Entry entry = this.sections.get(result.key);
@@ -538,6 +539,8 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 retryBake(result.key, entry);
                 continue;
             }
+            MeshUploadBudget.record(uploaded, (result.mesh.opaque == null ? 0L : result.mesh.opaque.byteSize())
+                    + (result.mesh.translucent == null ? 0L : result.mesh.translucent.byteSize()));
             DistantMesh opaque = null, translucent = null;
             try {
                 opaque = DistantMeshBuilder.uploadStatic(result.mesh.opaque);

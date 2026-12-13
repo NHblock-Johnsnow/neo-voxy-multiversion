@@ -12,7 +12,7 @@ import java.util.Arrays;
 
 import static org.lwjgl.opengl.GL45C.*;
 
-/** 仅合并连续、同页、同渲染状态的不透明静态网格。 */
+/** 仅合并连续、同渲染状态的不透明静态网格。 */
 public final class StaticMeshBatch {
     // 轻量批次不上传包围盒，避免计算调度开销超过省下的顶点处理。
     private static final int COMMAND_BYTES = 32, CULL_BYTES = 64;
@@ -24,11 +24,11 @@ public final class StaticMeshBatch {
     private ByteBuffer commands;
     private Shader cull;
     private boolean freshDepth, cullUnavailable;
-    private int batches, indirect, tested;
+    private int batches, indirect, tested, runs, direct, dispatches;
 
     public void beginFrame() {
         freshDepth = false;
-        batches = indirect = tested = 0;
+        batches = indirect = tested = direct = dispatches = 0;
     }
 
     public void depthBuilt() {
@@ -41,7 +41,8 @@ public final class StaticMeshBatch {
             mesh.drawPrepared(view, transform, curved);
             return;
         }
-        if (size == pending.length || size > 0 && pending[0].page != mesh.page) flush(pipeline, view);
+        if (size == pending.length) flush(pipeline, view);
+        if (size == 0 || pending[size - 1].page != mesh.page) runs++;
         pending[size++] = mesh;
         indices += mesh.preparedIndices();
     }
@@ -49,7 +50,8 @@ public final class StaticMeshBatch {
     public void flush(AbstractRenderPipeline pipeline, Viewport<?> view) {
         if (size == 0) return;
         try {
-            if (size < MIN_BATCH || (size < MIN_HIZ_MESHES && indices > size * 256 * 6)) {
+            if (size < MIN_BATCH || runs * 8 > size || (size < MIN_HIZ_MESHES && indices > size * 256 * 6)) {
+                direct += size;
                 for (int i = 0; i < size; i++) pending[i].drawPrepared(view, transform, false);
                 return;
             }
@@ -61,7 +63,7 @@ public final class StaticMeshBatch {
 
     public void discard() {
         Arrays.fill(pending, 0, size, null);
-        size = indices = 0;
+        size = indices = runs = 0;
     }
 
     private void drawIndirect(AbstractRenderPipeline pipeline, Viewport<?> view) {
@@ -79,19 +81,32 @@ public final class StaticMeshBatch {
         glNamedBufferData(buffer, commands, GL_STREAM_DRAW);
         if (useDepth) testDepth(pipeline, view);
 
-        int vao = pending[0].page.vao;
         int previous = glGetInteger(GL_DRAW_INDIRECT_BUFFER_BINDING);
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buffer);
-        glVertexArrayVertexBuffer(vao, 1, buffer, 20, stride);
-        glEnableVertexArrayAttrib(vao, 7);
-        glBindVertexArray(vao);
-        DistantShaders.uploadTransform(view.MVP);
-        glUniform3f(6, 0, 0, -1);
-        glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, 0L, size, stride);
-        glDisableVertexArrayAttrib(vao, 7);
-        glVertexArrayVertexBuffer(vao, 1, 0, 0, stride);
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, previous);
-        batches++;
+        try {
+            DistantShaders.uploadTransform(view.MVP);
+            glUniform3f(6, 0, 0, -1);
+            // 保持原顺序，跨页共享一次命令上传和深度测试。
+            for (int first = 0; first < size;) {
+                var page = pending[first].page;
+                int end = first + 1;
+                while (end < size && pending[end].page == page) end++;
+                int vao = page.vao;
+                glVertexArrayVertexBuffer(vao, 1, buffer, 20, stride);
+                glEnableVertexArrayAttrib(vao, 7);
+                try {
+                    glBindVertexArray(vao);
+                    glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, (long) first * stride, end - first, stride);
+                } finally {
+                    glDisableVertexArrayAttrib(vao, 7);
+                    glVertexArrayVertexBuffer(vao, 1, 0, 0, stride);
+                }
+                first = end;
+                batches++;
+            }
+        } finally {
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, previous);
+        }
         indirect += size;
     }
 
@@ -111,26 +126,37 @@ public final class StaticMeshBatch {
         int sampler = glGetIntegeri(GL_SAMPLER_BINDING, 3);
         int generic = glGetInteger(GL_SHADER_STORAGE_BUFFER_BINDING);
         int previous = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, 0);
-        long start = glGetInteger64i(GL_SHADER_STORAGE_BUFFER_START, 0);
-        long length = glGetInteger64i(GL_SHADER_STORAGE_BUFFER_SIZE, 0);
-        cull.bind();
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
-        glBindTextureUnit(3, view.hiZBuffer.getHizTextureId());
-        glBindSampler(3, 0);
-        DistantShaders.uploadTransform(view.MVP);
-        glDispatchCompute((size + 63) / 64, 1, 1);
-        glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
-        if (previous != 0 && length > 0) glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, previous, start, length);
-        else glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, previous);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, generic);
-        glBindTextureUnit(3, texture);
-        glBindSampler(3, sampler);
-        glUseProgram(program);
+        long start = previous == 0 ? 0 : glGetInteger64i(GL_SHADER_STORAGE_BUFFER_START, 0);
+        long length = previous == 0 ? 0 : glGetInteger64i(GL_SHADER_STORAGE_BUFFER_SIZE, 0);
+        try {
+            cull.bind();
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+            glBindTextureUnit(3, view.hiZBuffer.getHizTextureId());
+            glBindSampler(3, 0);
+            DistantShaders.uploadTransform(view.MVP);
+            glDispatchCompute((size + 63) / 64, 1, 1);
+            glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+        } finally {
+            if (previous != 0 && length > 0) glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, previous, start, length);
+            else glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, previous);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, generic);
+            glBindTextureUnit(3, texture);
+            glBindSampler(3, sampler);
+            glUseProgram(program);
+        }
+        dispatches++;
         tested += size;
     }
 
     public String debug() {
-        return "Static MDI batches/meshes, Hi-Z tested: " + batches + "/" + indirect + ", " + tested;
+        return "Static candidates/cache/culled " + DistantMesh.candidates + "/" + DistantMesh.cacheHits + "/" + DistantMesh.rejected
+                + " direct/MDI/runs " + direct + "/" + indirect + "/" + batches
+                + " Hi-Z tested/passes " + tested + "/" + dispatches;
+    }
+
+    public String memoryDebug() {
+        return "Distant mesh MiB " + (DistantMesh.residentBytes() >> 20)
+                + " page KiB used/total " + (StaticMeshPage.used >> 10) + "/" + (StaticMeshPage.allocated >> 10);
     }
 
     public void free() {

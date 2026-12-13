@@ -45,26 +45,36 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
         }
         var cam = mc.gameRenderer.getMainCamera().getPosition();
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantContraptionMaxChunks);
-        DistantContraptionManager.update(mc.level, cam.x, cam.y, cam.z, maxDist);
+        if (trackedLevel != mc.level) {
+            liveEntities.clear();
+            trackedLevel = mc.level;
+            for (var entity : mc.level.entitiesForRendering()) {
+                if (entity instanceof AbstractContraptionEntity ce) liveEntities.add(ce);
+            }
+        }
+        DistantContraptionManager.update(mc.level, liveEntities, cam.x, cam.y, cam.z, maxDist);
     }
 
+    private net.minecraft.client.multiplayer.ClientLevel trackedLevel;
     private final java.util.ArrayList<AbstractContraptionEntity> liveEntities = new java.util.ArrayList<>();
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = net.neoforged.bus.api.EventPriority.LOWEST)
     public void onJoin(EntityJoinLevelEvent event) {
-        if (event.getLevel().isClientSide && event.getEntity() instanceof AbstractContraptionEntity entity) {
+        if (event.getLevel() == trackedLevel && event.getEntity() instanceof AbstractContraptionEntity entity) {
             liveEntities.add(entity);
         }
     }
 
     @SubscribeEvent
     public void onUnload(LevelEvent.Unload event) {
-        if (event.getLevel().isClientSide()) liveEntities.removeIf(e -> e.level() == event.getLevel());
+        if (event.getLevel() != trackedLevel) return;
+        trackedLevel = null;
+        liveEntities.clear();
     }
 
     @SubscribeEvent
     public void onLeave(EntityLeaveLevelEvent event) {
-        if (event.getLevel().isClientSide && event.getEntity() instanceof AbstractContraptionEntity entity) {
+        if (event.getLevel() == trackedLevel && event.getEntity() instanceof AbstractContraptionEntity entity) {
             liveEntities.remove(entity);
         }
     }
@@ -76,6 +86,7 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
 
     @net.neoforged.bus.api.SubscribeEvent
     public void onLogout(net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        trackedLevel = null;
         liveEntities.clear();
         DistantContraptionManager.clearAll();
     }

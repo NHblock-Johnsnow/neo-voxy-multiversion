@@ -1,5 +1,7 @@
 package me.cortex.voxy.client.core;
 
+import me.cortex.voxy.client.compat.MeshUploadBudget;
+import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.common.util.ExceptionCleanup;
 
 import me.cortex.voxy.client.RenderStatistics;
@@ -402,6 +404,11 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         this.sectionRenderer.addDebug(debug);
         this.traversal.addDebug(debug);
         debug.add(staticMeshes.debug());
+        debug.add(staticMeshes.memoryDebug() + MeshUploadBudget.debug());
+        if (DistantMesh.rotorCalls > 0) {
+            debug.add("Rotor instances/calls " + DistantMesh.rotorInstances
+                    + "/" + DistantMesh.rotorCalls);
+        }
         RenderStatistics.addDebug(debug);
         debug.add("cmdHold: " + VoxyConfig.CONFIG.experimentalCmdListHold + " held " + this.heldFrameCount
                 + " built " + this.builtFrameCount + " run " + this.consecutiveHolds);
