@@ -96,6 +96,7 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
             mixins.add("sodium.MixinDefaultChunkRenderer");
         }
 
+        if (isLoadedEarly("powergrid")) mixins.add("powergrid.MixinWireSync");
         if (createInstalled) {
             mixins.add("create.MixinTrackRenderer");
             mixins.add("create.MixinTrackVisual");

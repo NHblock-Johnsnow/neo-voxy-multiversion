@@ -116,7 +116,7 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
     private void renderCommon(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, Matrix4f viewProjection,
                               double camX, double camY, double camZ, int depthFunc) {
         lastFrameDrawn = 0;
-        var snapshots = DistantContraptionManager.snapshots();
+        var snapshots = DistantContraptionManager.renderCandidates();
         if (snapshots.isEmpty()) {
             return;
         }

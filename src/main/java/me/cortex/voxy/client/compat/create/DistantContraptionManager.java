@@ -33,6 +33,7 @@ public final class DistantContraptionManager {
         CarriageMeshBaker.BakedCarriage mesh;
         Source source;
         long lastMeshBytes;
+        boolean parked;
         //M_local from AbstractContraptionEntity.applyLocalTransforms; the world position is kept
         //separately as doubles so the draw can be camera-relative without float world-coord error.
         final Matrix4f local = new Matrix4f();
@@ -72,6 +73,71 @@ public final class DistantContraptionManager {
     }
 
     private static final Map<UUID, Snapshot> SNAPSHOTS = new ConcurrentHashMap<>();
+    private static final Map<UUID, Snapshot> nearby = new ConcurrentHashMap<>();
+    private static final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<java.util.HashSet<UUID>> distant =
+            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+    private static int centerX, centerZ, radius = -1;
+    private static double largestBody;
+
+    private static int cell(double v) { return (int) Math.floor(v / 128); }
+
+    private static long cellKey(Snapshot s) {
+        return (long) cell(s.x) << 32 | (cell(s.z) & 0xffffffffL);
+    }
+
+    private static void unpark(UUID id, Snapshot s) {
+        if (!s.parked) return;
+        long key = cellKey(s);
+        var ids = distant.get(key);
+        ids.remove(id);
+        if (ids.isEmpty()) distant.remove(key);
+        s.parked = false;
+    }
+
+    private static void wake(UUID id, Snapshot s) {
+        unpark(id, s);
+        nearby.putIfAbsent(id, s);
+    }
+
+    private static void refreshArea(double x, double z, double reach) {
+        int cx = cell(x), cz = cell(z);
+        int range = (int) Math.ceil((reach + largestBody) / 128);
+        if (cx == centerX && cz == centerZ && range == radius) return;
+        centerX = cx;
+        centerZ = cz;
+        radius = range;
+        if (distant.isEmpty()) return;
+        // 稀疏世界遍历已有桶，密集世界只查询覆盖范围。
+        long side = 2L * range + 1;
+        if (side <= distant.size() / side) {
+            for (int a = cx - range; a <= cx + range; a++) {
+                for (int b = cz - range; b <= cz + range; b++) {
+                    var ids = distant.remove((long) a << 32 | (b & 0xffffffffL));
+                    if (ids != null) activate(ids);
+                }
+            }
+            return;
+        }
+        var it = distant.long2ObjectEntrySet().fastIterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            long key = entry.getLongKey();
+            if (Math.abs((int) (key >> 32) - cx) > range || Math.abs((int) key - cz) > range) continue;
+            activate(entry.getValue());
+            it.remove();
+        }
+    }
+
+    private static void activate(java.util.Set<UUID> ids) {
+        for (UUID id : ids) {
+            Snapshot s = SNAPSHOTS.get(id);
+            s.parked = false;
+            nearby.put(id, s);
+        }
+    }
+
+    static Map<UUID, Snapshot> renderCandidates() { return nearby; }
+
     private static final Map<UUID, RemotePose> REMOTE_POSES = new ConcurrentHashMap<>();
     private static final long REMOTE_TIMEOUT_NANOS = 1_500_000_000L;
 
@@ -217,6 +283,7 @@ public final class DistantContraptionManager {
                 continue;
             }
             var snap = SNAPSHOTS.computeIfAbsent(ce.getUUID(), k -> new Snapshot());
+            if (!snap.live) wake(ce.getUUID(), snap);
             snap.trackingBlocks = ce.getType().clientTrackingRange() * 16.0;
             snap.live = true;
             if (snap.mesh == null && !snap.bakeGaveNothing) {
@@ -225,6 +292,7 @@ public final class DistantContraptionManager {
                     if (!isCurrentUpdate(level, generation) || SNAPSHOTS.get(ce.getUUID()) != snap) return;
                     snap.source = source;
                     snap.boundRadius = boundRadiusOf(source);
+                    largestBody = Math.max(largestBody, snap.boundRadius);
                     snap.liveBakePending = true;
                 }
                 if (bakes < BAKES_PER_TICK && snap.liveBakePending) {
@@ -244,24 +312,12 @@ public final class DistantContraptionManager {
                 me.cortex.voxy.commonImpl.PerfStats.contraptionRebakeSkipped.increment();
             }
             if (snap.source != null) updatePose(ce, snap);
-            if (snap.mesh == null) {
-                trackMotion(ce, snap, now);
-                snap.x = ce.getX();
-                snap.y = ce.getY();
-                snap.z = ce.getZ();
-                snap.dim = dimId;
-                snap.lastSeenMs = now;
-                snap.entityId = ce.getId();
-                recordRail(ce, snap);
-                liveBodies.add(ce.getX(), ce.getY(), ce.getZ(), snap.boundRadius);
-                continue;
-            }
             trackMotion(ce, snap, now);
             snap.x = ce.getX();
             snap.y = ce.getY();
             snap.z = ce.getZ();
             snap.dim = dimId;
-            snap.lightPacked = DistantLightSampler.samplePeek(level,
+            if (snap.mesh != null) snap.lightPacked = DistantLightSampler.samplePeek(level,
                     (int) Math.floor(ce.getX()), (int) Math.floor(ce.getY()), (int) Math.floor(ce.getZ()));
             snap.lastSeenMs = now;
             snap.entityId = ce.getId();
@@ -270,108 +326,49 @@ public final class DistantContraptionManager {
         }
 
         var storage = storageFor(level);
-        for (var entry : SNAPSHOTS.entrySet()) {
-            if (!seenThisTick.contains(entry.getKey())) {
-                var snap = entry.getValue();
-                //The tick it stops being live is the tick its pose stops changing, so that is when the
-                //already and the structure mints a fresh record when it is next seen.
-                if (snap.live && !snap.movedWhileSeen && storage != null) {
-                    ContraptionStore.save(storage, entry.getKey(), snap);
-                }
-                snap.live = false;
+        double reach = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0;
+        refreshArea(camX, camZ, Math.max(reach, maxDist + Math.max(32, liveBodies.largest)));
+        for (var entry : nearby.entrySet()) {
+            UUID id = entry.getKey();
+            if (seenThisTick.contains(id)) continue;
+            Snapshot s = entry.getValue();
+            if (s.live && !s.movedWhileSeen && storage != null) ContraptionStore.save(storage, id, s);
+            s.live = false;
+            if (!dimId.equals(s.dim)) {
+                dropMesh(s);
+                nearby.remove(id);
+                SNAPSHOTS.remove(id);
+                continue;
             }
-        }
-
-        if (liveBodies.size != 0) {
-            for (var entry : SNAPSHOTS.entrySet()) {
-                var s = entry.getValue();
-                if (seenThisTick.contains(entry.getKey()) || !dimId.equals(s.dim)
-                        || now - s.lastSeenMs < 2000) {
+            double dx = s.x - camX, dy = s.y - camY, dz = s.z - camZ;
+            double distanceSq = dx * dx + dy * dy + dz * dz;
+            if (now - s.lastSeenMs >= 2000) {
+                if (s.mesh == null && s.source == null) {
+                    observeRestore(id);
+                    nearby.remove(id);
+                    SNAPSHOTS.remove(id);
                     continue;
                 }
                 if (liveBodies.matches(s.x, s.y, s.z, s.boundRadius)
-                        || (s.movedWhileSeen && s.railAxis >= 0 && liveRails.matches(s.railU, s.railAxis, s.railV, 0))) {
-                    removeDead(entry.getKey());
+                        || (s.movedWhileSeen && s.railAxis >= 0 && liveRails.matches(s.railU, s.railAxis, s.railV, 0))
+                        || missing(level, s, distanceSq, reach)) {
+                    removeDead(id);
+                    continue;
                 }
             }
+            double evict = maxDist + 32 + s.boundRadius;
+            if (distanceSq <= evict * evict) continue;
+            dropMesh(s);
+            if (s.source == null || s.movedWhileSeen) continue;
+            if (Math.abs(cell(s.x) - centerX) <= radius && Math.abs(cell(s.z) - centerZ) <= radius) continue;
+            distant.computeIfAbsent(cellKey(s), key -> new java.util.HashSet<>()).add(id);
+            s.parked = true;
+            nearby.remove(id);
         }
 
-        // 本轮常规删除已完成；后续烘焙从当前代次开始，避免跳过正常预算结算。
         generation = snapshotGeneration;
         bakeDormant(camX, camY, camZ, maxDist, BAKES_PER_TICK - bakes);
         if (!isCurrentUpdate(level, generation)) return;
-
-        double reach = net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0;
-        SNAPSHOTS.entrySet().removeIf(entry -> {
-            var s = entry.getValue();
-            if (seenThisTick.contains(entry.getKey())) {
-                return false;
-            }
-            //Neither mesh nor source: it cannot draw, rebake, or persist, and the only thing that
-            //refills it is a live re-sighting, which mints its own fields anyway. Nothing on disk
-            //either - the save rejects a null source.
-            if (s.mesh == null && s.source == null && now - s.lastSeenMs >= 2000) {
-                observeRestore(entry.getKey());
-                return true;
-            }
-            double sx = s.x - camX, sy = s.y - camY, sz = s.z - camZ;
-            double anchorDistSq = sx * sx + sy * sy + sz * sz;
-            double presenceRadius = Math.min(s.trackingBlocks, Math.max(16.0, reach - 8.0));
-            if (anchorDistSq > presenceRadius * presenceRadius) {
-                //Anchor beyond certain tracking. If the camera is at least near the body, ask the level.
-                double bodyReach = presenceRadius + s.boundRadius;
-                if (anchorDistSq <= bodyReach * bodyReach
-                        && now - s.lastSeenMs >= 2000 && disassembledInPlace(level, s)) {
-                    closeMesh(s);
-                    observeRestore(entry.getKey());
-                    if (storage != null) {
-                        ContraptionStore.remove(storage, entry.getKey());
-                    }
-                    return true;
-                }
-                return false;
-            }
-            //Grace only for entity-sync lag: any longer and a player who disassembles a structure and
-            //walks off crosses the presence line before the check fires, leaving a permanent ghost.
-            if (now - s.lastSeenMs < 2000) {
-                return false;
-            }
-            if (!level.isLoaded(net.minecraft.core.BlockPos.containing(s.x, s.y, s.z))) {
-                return false;
-            }
-            closeMesh(s);
-            observeRestore(entry.getKey());
-            //Presence removal means the structure no longer exists - the record goes with it, or the
-            //same ghost restores at the next world entry and has to be walked to all over again.
-            if (storage != null) {
-                ContraptionStore.remove(storage, entry.getKey());
-            }
-            return true;
-        });
-
-        SNAPSHOTS.entrySet().removeIf(entry -> {
-            var s = entry.getValue();
-            if (seenThisTick.contains(entry.getKey())) {
-                return false;
-            }
-            //The anchor is a point; the body reaches boundRadius past it. Without the margin a long
-            //structure whose anchor sits just past the line has its mesh dropped while its near end is
-            //still on screen.
-            double evictDist = maxDist + 32.0 + s.boundRadius;
-            double evictDistSq = evictDist * evictDist;
-            //Another dimension's snapshot is not coming back into view here, and the renderer filters on
-            //dimension anyway, so that one goes entirely - the record is on disk if it is worth keeping.
-            if (!dimId.equals(s.dim)) {
-                dropMesh(s);
-                return true;
-            }
-            double sx = s.x - camX, sy = s.y - camY, sz = s.z - camZ;
-            if ((sx * sx + sy * sy + sz * sz) > evictDistSq) {
-                dropMesh(s);
-            }
-            return false;
-        });
-
         enforceGpuBudget(camX, camY, camZ);
         snapshotCount = SNAPSHOTS.size();
     }
@@ -397,6 +394,13 @@ public final class DistantContraptionManager {
         }
     }
 
+    private static boolean missing(ClientLevel level, Snapshot s, double distanceSq, double reach) {
+        double presence = Math.min(s.trackingBlocks, Math.max(16, reach - 8));
+        if (distanceSq <= presence * presence) return level.isLoaded(BlockPos.containing(s.x, s.y, s.z));
+        double outer = presence + s.boundRadius;
+        return distanceSq <= outer * outer && disassembledInPlace(level, s);
+    }
+
     private static void applyRemotePoses(ResourceLocation dimension, long nowNanos, long nowMs) {
         REMOTE_POSES.entrySet().removeIf(entry -> {
             RemotePose track = entry.getValue();
@@ -408,6 +412,7 @@ public final class DistantContraptionManager {
             if (snap == null || !dimension.equals(track.dimension) || track.current == null) {
                 return false;
             }
+            if (snap.parked) wake(entry.getKey(), snap);
             ContraptionPose a = track.previous == null ? track.current : track.previous;
             ContraptionPose b = track.current;
             float t = Math.clamp((float) age / track.intervalNanos, 0.0f, 1.0f);
@@ -624,6 +629,8 @@ public final class DistantContraptionManager {
             snap.lastSeenMs = System.currentTimeMillis();
             snap.live = false;
             SNAPSHOTS.put(entry.id(), snap);
+            nearby.put(entry.id(), snap);
+            largestBody = Math.max(largestBody, snap.boundRadius);
             restoredCount++;
         });
         snapshotCount = SNAPSHOTS.size();
@@ -672,7 +679,7 @@ public final class DistantContraptionManager {
         }
         if (residentGpuBytes <= budget) return;
         var candidates = new java.util.ArrayList<GpuEviction>();
-        for (var snap : SNAPSHOTS.values()) {
+        for (var snap : nearby.values()) {
             if (snap.mesh == null || snap.live) continue;
             double dx = snap.x - camX, dy = snap.y - camY, dz = snap.z - camZ;
             double distanceSquared = dx * dx + dy * dy + dz * dz;
@@ -697,15 +704,12 @@ public final class DistantContraptionManager {
         var level = Minecraft.getInstance().level;
         long generation = snapshotGeneration;
         long budget = (long) VoxyConfig.CONFIG.distantContraptionGpuBudgetMiB * 1024L * 1024L;
-        double maxDistSq = maxDist * maxDist;
-        //Candidates rejected for size this tick. Without this the loop keeps picking the same nearest
-        //one, finds it does not fit, and burns its whole allowance doing nothing.
-        var tooBig = new java.util.HashSet<Snapshot>();
         for (int done = 0; done < allowance; done++) {
             Snapshot nearest = null;
             double nearestDistSq = Double.MAX_VALUE;
-            for (var snap : SNAPSHOTS.values()) {
-                if (!isDormant(snap) || tooBig.contains(snap)) {
+            for (var snap : nearby.values()) {
+                if (!isDormant(snap) || (budget > 0 && snap.lastMeshBytes > 0
+                        && snap.lastMeshBytes > budget - residentGpuBytes)) {
                     continue;
                 }
                 double dx = snap.x - camX, dy = snap.y - camY, dz = snap.z - camZ;
@@ -721,11 +725,6 @@ public final class DistantContraptionManager {
             }
             if (nearest == null) {
                 return;
-            }
-            if (budget > 0 && nearest.lastMeshBytes > 0
-                    && residentGpuBytes + nearest.lastMeshBytes > budget) {
-                tooBig.add(nearest);
-                continue;
             }
             var mesh = bakeBlocks(nearest.source);
             if (!isCurrentUpdate(level, generation)) {
@@ -799,6 +798,7 @@ public final class DistantContraptionManager {
         } finally {
             SCRATCH_POSE.popPose();
         }
+        wake(ce.getUUID(), snap);
         snap.x = ce.getX();
         snap.y = ce.getY();
         snap.z = ce.getZ();
@@ -819,8 +819,12 @@ public final class DistantContraptionManager {
         observeRestore(id);
         Snapshot snap = SNAPSHOTS.remove(id);
         // 保留活动更新门禁；正在回调中的任务由外层检查代次并回收。
-        if (snap != null) snapshotGeneration++;
-        if (snap != null) closeMesh(snap);
+        if (snap != null) {
+            snapshotGeneration++;
+            unpark(id, snap);
+            nearby.remove(id);
+            closeMesh(snap);
+        }
         var level = Minecraft.getInstance().level;
         if (level != null) {
             var storage = storageFor(level);
@@ -853,6 +857,10 @@ public final class DistantContraptionManager {
         for (var snap : SNAPSHOTS.values()) {
             closeMesh(snap);
         }
+        nearby.clear();
+        distant.clear();
+        largestBody = 0;
+        radius = -1;
         SNAPSHOTS.clear();
         REMOTE_POSES.clear();
         snapshotCount = 0;

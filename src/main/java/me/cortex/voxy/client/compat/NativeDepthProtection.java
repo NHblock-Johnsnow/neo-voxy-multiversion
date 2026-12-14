@@ -78,6 +78,7 @@ public final class NativeDepthProtection {
             if (Math.abs(sx * 16.0 + 8 - x) <= reach && Math.abs(sz * 16.0 + 8 - z) <= reach) entries.add(entry);
         }
 
+        public void remove(T entry) { entries.remove(entry); }
         public void clear() { entries.clear(); valid = false; }
         public int size() { return entries.size(); }
         public T get(int index) { return entries.get(index); }

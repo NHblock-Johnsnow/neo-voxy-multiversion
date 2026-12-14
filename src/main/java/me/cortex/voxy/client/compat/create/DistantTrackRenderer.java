@@ -1,5 +1,8 @@
 package me.cortex.voxy.client.compat.create;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import com.simibubi.create.AllPartialModels;
 import com.simibubi.create.CreateClient;
 import com.simibubi.create.content.trains.graph.TrackEdge;
@@ -76,7 +79,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
 
     private final NativeDepthProtection.Candidates<MeshUnit> nativeCandidates = new NativeDepthProtection.Candidates<>();
     private List<MeshUnit> units = new ArrayList<>();
-    private Map<Long, MeshUnit> straightUnits = Map.of();
+    private Long2ObjectMap<MeshUnit> straightUnits = Long2ObjectMaps.emptyMap();
     private long lastCheckMs;
     private net.minecraft.client.multiplayer.ClientLevel bakedLevel;
     private net.minecraft.client.multiplayer.ClientLevel checkedLevel;
@@ -86,24 +89,24 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
     private static final int MESH_ATTEMPTS_PER_TICK = 2;
     private BakeTask pendingBake;
 
-    private static final class BakeTask {
+    private final class BakeTask {
         final net.minecraft.client.multiplayer.ClientLevel level;
         final long generation;
         final Object railways = CreateClient.RAILWAYS;
         final long version = CreateClient.RAILWAYS.version;
         final List<TrackGraph> graphs = new ArrayList<>(CreateClient.RAILWAYS.trackNetworks.values());
-        final long[] checksums = new long[this.graphs.size()];
+        final GraphState[] states = new GraphState[this.graphs.size()];
         final List<MeshUnit> replacement = new ArrayList<>();
         java.util.Iterator<Map.Entry<Long, List<StraightBlock>>> sections;
         java.util.Iterator<Turn> turns;
-        final Map<Long, MeshUnit> straightUnits = new HashMap<>();
+        final Long2ObjectOpenHashMap<MeshUnit> straightUnits = new Long2ObjectOpenHashMap<>();
         Preparation preparation = new Preparation();
 
         BakeTask(net.minecraft.client.multiplayer.ClientLevel level, long generation) {
             this.level = level;
             this.generation = generation;
             for (int i = 0; i < this.graphs.size(); i++) {
-                this.checksums[i] = this.graphs.get(i).getChecksum();
+                this.states[i] = graphStates.get(graphs.get(i).id);
             }
         }
     }
@@ -242,7 +245,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         closeUnits(this.units);
         nativeCandidates.clear();
         this.units.clear();
-        straightUnits = Map.of();
+        straightUnits = Long2ObjectMaps.emptyMap();
         tileCount = 0;
         this.bakedLevel = null;
         this.checkedLevel = null;
@@ -253,10 +256,16 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         this.backstopArmed = false;
     }
 
-    //Per-graph checksums from the last check, and whether each graph reaches into the baked dimension.
-    //Relevance is only recomputed when that graph's checksum moved - the node scan is what checksums
-    //exist to avoid.
-    private final java.util.Map<java.util.UUID, long[]> graphStates = new java.util.HashMap<>();
+    private static final class GraphState {
+        final long checksum;
+        boolean relevant;
+        long checked;
+
+        GraphState(long checksum) { this.checksum = checksum; }
+    }
+
+    private final Map<java.util.UUID, GraphState> graphStates = new HashMap<>();
+    private long checkSerial;
     private long lastVersion;
     private long versionQuietSinceMs;
     private boolean backstopArmed;
@@ -280,38 +289,36 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
 
         boolean relevantChanged = levelChanged || this.rebakePending;
         try {
-            var seen = new java.util.HashSet<java.util.UUID>();
+            checkSerial++;
             for (TrackGraph graph : CreateClient.RAILWAYS.trackNetworks.values()) {
                 long checksum = graph.getChecksum();
-                var id = graph.id;
-                seen.add(id);
-                long[] state = this.graphStates.get(id);
-                if (state == null || state[0] != checksum || levelChanged) {
-                    boolean relevant = false;
-                    for (TrackNodeLocation location : graph.getNodes()) {
-                        if (dimension.equals(location.getDimension())) {
-                            relevant = true;
-                            break;
+                GraphState state = graphStates.get(graph.id);
+                if (state == null || state.checksum != checksum || levelChanged) {
+                    // 已确定重建时，维度归属交给分帧解析，避免重复扫描全部节点。
+                    relevantChanged |= state != null && state.relevant;
+                    state = new GraphState(checksum);
+                    if (!relevantChanged) {
+                        for (TrackNodeLocation location : graph.getNodes()) {
+                            if (dimension.equals(location.getDimension())) {
+                                relevantChanged = true;
+                                break;
+                            }
                         }
                     }
-                    boolean wasRelevant = state != null && state[1] != 0;
-                    if (relevant || wasRelevant) {
-                        relevantChanged = true;
-                    }
-                    this.graphStates.put(id, new long[]{checksum, relevant ? 1 : 0});
+                    graphStates.put(graph.id, state);
                 }
+                state.checked = checkSerial;
             }
-            var removed = this.graphStates.keySet().iterator();
-            while (removed.hasNext()) {
-                var id = removed.next();
-                if (!seen.contains(id)) {
-                    if (this.graphStates.get(id)[1] != 0) {
-                        relevantChanged = true;
-                    }
+            if (graphStates.size() != CreateClient.RAILWAYS.trackNetworks.size()) {
+                var removed = graphStates.values().iterator();
+                while (removed.hasNext()) {
+                    GraphState state = removed.next();
+                    if (state.checked == checkSerial) continue;
+                    relevantChanged |= state.relevant;
                     removed.remove();
                 }
             }
-        } catch (Throwable e) {
+        } catch (RuntimeException e) {
             this.rebakePending |= relevantChanged;
             return; // graph 同步中，保留本轮已发现的变化并按间隔重试。
         }
@@ -357,7 +364,10 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
             while (graphIndex < task.graphs.size()) {
                 if (--budget < 0) return false;
                 TrackGraph graph = task.graphs.get(graphIndex);
-                if (nodes == null) nodes = graph.getNodes().iterator();
+                if (nodes == null) {
+                    nodes = graph.getNodes().iterator();
+                    task.states[graphIndex].relevant = false;
+                }
                 if (!nodes.hasNext()) {
                     nodes = null;
                     graphIndex++;
@@ -365,6 +375,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                 }
                 var location = nodes.next();
                 if (!dimension.equals(location.getDimension())) continue;
+                task.states[graphIndex].relevant = true;
                 TrackNode node = graph.locateNode(location);
                 if (node == null) continue;
                 for (var connection : graph.getConnectionsFrom(node).entrySet()) {
@@ -498,11 +509,6 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                 this.lastCheckMs = 0;
                 return;
             }
-            if (!this.isCurrentBake(mc, task.level, task.generation)) {
-                LodPipelineHooks.distantTrackMeshesReady = false;
-                this.cancelBake();
-                return;
-            }
             var previous = this.units;
             nativeCandidates.clear();
             this.units = task.replacement;
@@ -539,7 +545,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         if (networks.size() != task.graphs.size()) return false;
         for (int i = 0; i < task.graphs.size(); i++) {
             TrackGraph graph = task.graphs.get(i);
-            if (networks.get(graph.id) != graph || graph.getChecksum() != task.checksums[i]) return false;
+            if (networks.get(graph.id) != graph || graph.getChecksum() != task.states[i].checksum) return false;
         }
         return this.currentRailways(task);
     }
@@ -607,14 +613,21 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
 
     private boolean bakeSection(Minecraft mc, long sectionKey, List<StraightBlock> blocks, BakeTask task) {
         var previous = bakedLevel == task.level ? straightUnits.get(sectionKey) : null;
-        int[] lights = new int[blocks.size()];
+        boolean same = previous != null && blocks.equals(previous.blocks);
+        int[] lights = same ? previous.lights : new int[blocks.size()];
         try (var sampler = DistantLightSampler.batch(mc.level)) {
             for (int i = 0; i < blocks.size(); i++) {
                 var pos = blocks.get(i).pos();
-                lights[i] = sampler.sample(pos.getX(), pos.getY(), pos.getZ());
+                int light = sampler.sample(pos.getX(), pos.getY(), pos.getZ());
+                if (same && lights[i] == light) continue;
+                if (same) {
+                    lights = lights.clone();
+                    same = false;
+                }
+                lights[i] = light;
             }
         }
-        if (previous != null && blocks.equals(previous.blocks) && java.util.Arrays.equals(lights, previous.lights)) {
+        if (same) {
             previous.owners++;
             task.replacement.add(previous);
             task.straightUnits.put(sectionKey, previous);

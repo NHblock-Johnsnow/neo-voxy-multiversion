@@ -73,16 +73,18 @@ public final class DistantLightSampler {
                     int sx = x >> (5 + lvl), sy = ay >> (5 + lvl), sz = z >> (5 + lvl);
                     long key = me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(lvl, sx, sy, sz);
                     me.cortex.voxy.common.world.WorldSection section = null;
+                    boolean cached = false;
                     for (int i = 0; i < this.size; i++) {
                         if (this.keys[i] == key) {
+                            cached = true;
                             section = this.sections[i];
                             break;
                         }
                     }
                     boolean temporary = false;
-                    if (section == null) {
+                    if (!cached) {
+                        // 同一采样批次也缓存缺失区段，避免每个方块反复读库。
                         section = engine.acquireIfExists(lvl, sx, sy, sz);
-                        if (section == null) continue;
                         if (this.size < this.sections.length) {
                             this.keys[this.size] = key;
                             this.sections[this.size++] = section;
@@ -91,6 +93,7 @@ public final class DistantLightSampler {
                             temporary = true;
                         }
                     }
+                    if (section == null) continue;
                     try {
                         int lx = (x >> lvl) & 31, ly = (ay >> lvl) & 31, lz = (z >> lvl) & 31;
                         long voxel = section.get(lx | (lz << 5) | (ly << 10));
@@ -112,7 +115,7 @@ public final class DistantLightSampler {
             for (int i = 0; i < this.size; i++) {
                 var section = this.sections[i];
                 this.sections[i] = null;
-                cleanup.run(section::release);
+                if (section != null) cleanup.run(section::release);
             }
             this.size = 0;
             if (engine != null) cleanup.run(engine::releaseRef);

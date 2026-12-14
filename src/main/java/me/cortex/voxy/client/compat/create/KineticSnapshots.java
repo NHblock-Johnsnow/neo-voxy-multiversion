@@ -52,6 +52,9 @@ public final class KineticSnapshots {
         return captureThread == Thread.currentThread();
     }
 
+    private static final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<java.util.ArrayList<Bucket>> columns =
+            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+
     static final class Bucket {
         final Map<BlockPos, Snap> geoms = new HashMap<>();
         final java.util.Set<BlockPos> invalidated = new java.util.HashSet<>();
@@ -66,6 +69,7 @@ public final class KineticSnapshots {
 
         Bucket(long key) {
             this.key = key;
+            columns.computeIfAbsent(column(), k -> new java.util.ArrayList<>(2)).add(this);
             pruneNeeded = true;
             sectionRevision++;
         }
@@ -89,7 +93,19 @@ public final class KineticSnapshots {
             snapshotCount += delta;
         }
 
+        long column() {
+            return net.minecraft.world.level.ChunkPos.asLong(BlockPos.getX(key), BlockPos.getZ(key));
+        }
+
+        void prioritize() {
+            dirty = true;
+            REBAKE.addFirst(this);
+        }
+
         void dispose() {
+            var list = columns.get(column());
+            list.remove(this);
+            if (list.isEmpty()) columns.remove(column());
             sectionRevision++;
             REBAKE.remove(this);
             snapshotCount -= visible;
@@ -298,6 +314,7 @@ public final class KineticSnapshots {
         for (Bucket bucket : SECTIONS.values()) {
             bucket.close();
         }
+        columns.clear();
         SECTIONS.clear();
         sectionRevision++;
         CAPTURE_QUEUE.clear();
@@ -345,8 +362,7 @@ public final class KineticSnapshots {
             Snap removed = bucket == null ? null : bucket.remove(pos);
             if (bucket != null) bucket.invalidated.remove(pos);
             if (removed != null && !removed.hollow()) {
-                bucket.markDirty();
-                REBAKE.addFirst(bucket);
+                bucket.prioritize();
             }
             BEARING_POSITIONS.remove(pos);
         }
@@ -434,32 +450,21 @@ public final class KineticSnapshots {
             if (!(chunk instanceof net.minecraft.world.level.chunk.LevelChunk levelChunk)) {
                 continue;
             }
-            if (!SECTIONS.isEmpty()) {
-                for (int sy = level.getMinSection(); sy < level.getMaxSection(); sy++) {
-                    long bucketKey = BlockPos.asLong(cx, sy, cz);
-                    Bucket bucket = SECTIONS.get(bucketKey);
-                    if (bucket == null) {
-                        continue;
-                    }
-                    boolean wasDirty = bucket.dirty;
-                    bucket.geoms.entrySet().removeIf(entry -> {
-                        BlockPos snapPos = entry.getKey();
-                        if ((snapPos.getX() >> 4) != cx || (snapPos.getZ() >> 4) != cz) {
-                            return false;
-                        }
-                        if (levelChunk.getBlockEntities().get(snapPos) instanceof KineticBlockEntity) {
-                            return false;
-                        }
+            var column = columns.get(net.minecraft.world.level.ChunkPos.asLong(cx, cz));
+            if (column != null) {
+                for (int j = 0; j < column.size(); j++) {
+                    Bucket bucket = column.get(j);
+                    boolean changed = bucket.geoms.entrySet().removeIf(entry -> {
+                        BlockPos pos = entry.getKey();
+                        if (levelChunk.getBlockEntities().get(pos) instanceof KineticBlockEntity) return false;
                         if (!entry.getValue().hollow()) bucket.adjust(-1);
-                        pruneNeeded = true;
-                        bucket.markDirty();
-                        bucket.invalidated.remove(snapPos);
-                        BEARING_POSITIONS.remove(snapPos);
+                        bucket.invalidated.remove(pos);
+                        BEARING_POSITIONS.remove(pos);
                         return true;
                     });
-                    //A ghost dropped here floats over loaded terrain until the rebake lands
-                    if (bucket.dirty && !wasDirty) {
-                        REBAKE.addFirst(bucket);
+                    if (changed) {
+                        bucket.prioritize();
+                        if (bucket.geoms.isEmpty()) pruneNeeded = true;
                     }
                 }
             }
@@ -480,8 +485,7 @@ public final class KineticSnapshots {
                         if (bucket != null) bucket.invalidated.remove(bePos);
                         if (removed != null) {
                             if (!removed.hollow()) {
-                                bucket.markDirty();
-                                REBAKE.addFirst(bucket);
+                                bucket.prioritize();
                             }
                             BEARING_POSITIONS.remove(bePos);
                         }

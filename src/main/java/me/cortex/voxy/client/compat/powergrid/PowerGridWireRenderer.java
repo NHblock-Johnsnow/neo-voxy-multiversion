@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.compat.powergrid;
 
+import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
 import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.create.DistantLightSampler;
@@ -26,7 +27,6 @@ import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import me.cortex.voxy.client.compat.NearbyBuckets;
 import java.util.HashMap;
@@ -46,20 +46,23 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
             "powergrid:hanging_wire", "powergrid:block_wire", "powergrid:cord", "powergrid:string_light_cord");
     private static final int MAX_SEGMENTS = 192;
     private static final long SAVE_INTERVAL_MS = 2000;
+    private static volatile PowerGridWireRenderer active;
+    private final ReferenceLinkedOpenHashSet<Entity> changed = new ReferenceLinkedOpenHashSet<>();
+    private final ReferenceLinkedOpenHashSet<Entity> moving = new ReferenceLinkedOpenHashSet<>();
+    private final ReferenceLinkedOpenHashSet<Entity> audit = new ReferenceLinkedOpenHashSet<>();
     private final Map<UUID, Entity> live = new HashMap<>();
     private final Map<UUID, Entry> wires = new HashMap<>();
     private final Map<Class<?>, Reflection> reflections = new HashMap<>();
     private ClientLevel loadedLevel;
     private boolean storageLoaded;
-    private final Map<Long, ArrayList<Entry>> buckets = new HashMap<>();
+    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ArrayList<Entry>> buckets = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
     private final ArrayList<Entry> spanning = new ArrayList<>();
     private final ArrayList<Entry> nearby = new ArrayList<>();
-    private final LinkedHashSet<Entry> pending = new LinkedHashSet<>();
+    private final ReferenceLinkedOpenHashSet<Entry> pending = new ReferenceLinkedOpenHashSet<>();
     private final ConcurrentLinkedQueue<Entry> warmed = new ConcurrentLinkedQueue<>();
     private Vec3 lastCamera = Vec3.ZERO;
     private double lastRange = -1;
     private int tick;
-    private boolean reflectionError;
 
     public static volatile int wireCount;
     public static volatile int lastFrameDrawn;
@@ -197,10 +200,31 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         for (Entry entry : spanning) consider(entry, cam, range + 64);
     }
 
+    public static void onWireChanged(Entity entity) {
+        var renderer = active;
+        if (renderer == null || entity.level() != renderer.loadedLevel) return;
+        var mc = Minecraft.getInstance();
+        if (mc.isSameThread()) renderer.changed.add(entity);
+        else mc.execute(() -> onWireChanged(entity));
+    }
+
+    private void track(Entity entity) {
+        Entity old = live.put(entity.getUUID(), entity);
+        if (old != null && old != entity) untrack(old);
+        changed.add(entity);
+    }
+
+    private void untrack(Entity entity) {
+        live.remove(entity.getUUID(), entity);
+        changed.remove(entity);
+        moving.remove(entity);
+        audit.remove(entity);
+    }
+
     @SubscribeEvent(priority = net.neoforged.bus.api.EventPriority.LOWEST)
     public void onEntityJoin(EntityJoinLevelEvent event) {
         if (event.getLevel() == loadedLevel && isWire(event.getEntity())) {
-            live.put(event.getEntity().getUUID(), event.getEntity());
+            track(event.getEntity());
         }
     }
 
@@ -209,7 +233,7 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         Entity entity = event.getEntity();
         if (!(event.getLevel() instanceof ClientLevel level) || !isWire(entity)) return;
         if (level != loadedLevel) return;
-        live.remove(entity.getUUID(), entity);
+        untrack(entity);
         var reason = entity.getRemovalReason();
         var player = Minecraft.getInstance().player;
         boolean removedNearby = player != null && entity.distanceToSqr(player) < 32.0 * 32.0;
@@ -235,10 +259,18 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         ensureDimension(mc.level);
         refresh(mc.gameRenderer.getMainCamera().getPosition(), cfg.createRenderDistance(cfg.distantPowerGridWireMaxChunks));
         if ((++tick & 1) != 0) return;
-        for (var iterator = live.values().iterator(); iterator.hasNext();) {
-            Entity entity = iterator.next();
-            if (entity.isRemoved()) iterator.remove();
-            else capture(mc.level, entity, false);
+        // 静态线路约两秒轮查一遍；动态端点及同步包仍按原频率处理。
+        int auditCount = Math.min(128, (audit.size() + 19) / 20);
+        for (int i = 0; i < auditCount; i++) changed.add(audit.removeFirst());
+        if (!moving.isEmpty()) changed.addAll(moving);
+        while (!changed.isEmpty()) {
+            Entity entity = changed.removeFirst();
+            if (live.get(entity.getUUID()) != entity) continue;
+            if (entity.isRemoved()) {
+                untrack(entity);
+                continue;
+            }
+            capture(mc.level, entity, false);
         }
         for (Entry entry; (entry = warmed.poll()) != null;) {
             if (entry.nearby) pending.add(entry);
@@ -278,8 +310,9 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
             if (loadedLevel != null) checkpoint(loadedLevel);
             clear();
             loadedLevel = level;
+            active = this;
             for (Entity entity : level.entitiesForRendering()) {
-                if (isWire(entity)) live.put(entity.getUUID(), entity);
+                if (isWire(entity)) track(entity);
             }
         }
         if (storageLoaded) return;
@@ -292,20 +325,40 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
     }
 
     private void capture(ClientLevel level, Entity entity, boolean forceSave) {
-        if (this.reflectionError) return;
+        Class<?> type = entity.getClass();
+        Reflection reflection = reflections.get(type);
+        if (reflection == null) {
+            if (reflections.containsKey(type)) {
+                moving.remove(entity);
+                audit.remove(entity);
+                return;
+            }
+            try {
+                reflection = new Reflection(type, wireType(entity));
+                reflections.put(type, reflection);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                reflections.put(type, null);
+                Logger.error("Unsupported PowerGrid wire type " + type.getName(), error);
+                return;
+            }
+        }
         try {
-            Reflection reflection = reflections.computeIfAbsent(entity.getClass(), type -> {
-                try {
-                    return new Reflection(type, wireType(entity));
-                } catch (Exception e) {
-                    throw new IllegalStateException(e);
+            if (!forceSave) {
+                if (reflection.moving(entity)) {
+                    audit.remove(entity);
+                    moving.add(entity);
+                } else {
+                    moving.remove(entity);
+                    audit.add(entity);
                 }
-            });
-            Source source = reflection.read(entity);
-            if (source == null || !source.valid()) return;
+            }
             UUID id = entity.getUUID();
             Entry entry = wires.get(id);
-            long signature = source.signature();
+            Source source = reflection.read(entity, entry);
+            if (source == null) return;
+            boolean unchanged = entry != null && source == entry.source;
+            if (!unchanged && !source.valid()) return;
+            long signature = unchanged ? entry.signature : source.signature();
             if (entry == null || entry.signature != signature) {
                 long lastSave = entry == null ? 0 : entry.lastSavedMs;
                 if (entry != null) forget(entry);
@@ -314,16 +367,17 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
                 entry.savePending = true;
                 index(entry);
             }
+            if (!entry.savePending) return;
             long now = System.currentTimeMillis();
-            if (entry.savePending && (forceSave || now - entry.lastSavedMs >= SAVE_INTERVAL_MS)) {
+            if (forceSave || now - entry.lastSavedMs >= SAVE_INTERVAL_MS) {
                 entry.savePending = !PowerGridWireStore.save(storageFor(level), id, source);
                 entry.lastSavedMs = now;
             }
-        } catch (Throwable t) {
-            if (!reflectionError) {
-                reflectionError = true;
-                Logger.error("PowerGrid wire LOD API mismatch; compatibility disabled for this session", t);
-            }
+        } catch (ReflectiveOperationException | ClassCastException error) {
+            reflections.put(type, null);
+            moving.remove(entity);
+            audit.remove(entity);
+            Logger.error("Reading PowerGrid wire " + type.getName(), error);
         }
     }
 
@@ -513,20 +567,33 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
         spanning.clear();
         wires.clear();
         live.clear();
+        changed.clear();
+        moving.clear();
+        audit.clear();
+        if (active == this) active = null;
         loadedLevel = null;
         storageLoaded = false;
         reflections.clear();
-        reflectionError = false;
         wireCount = 0; lastFrameDrawn = 0;
     }
 
     private static final class Reflection {
         final boolean polyline;
+        final Field dynamic;
         final Field terminal1, terminal2, placedLength, segments, pointDirection, pointLength;
         final Method getWireEntry, getColor, thickness, texture;
 
-        Reflection(Class<?> wireClass, String type) throws Exception {
+        Reflection(Class<?> wireClass, String type) throws ReflectiveOperationException {
             polyline = "powergrid:block_wire".equals(type);
+            Field flags = null;
+            if (!polyline) {
+                try {
+                    flags = findField(wireClass, "dynamic");
+                } catch (NoSuchFieldException ignored) {
+                    // 旧版没有动态标记，沿用高频轮询。
+                }
+            }
+            dynamic = flags;
             terminal1 = polyline ? null : wireClass.getField("terminalPos1");
             terminal2 = polyline ? null : wireClass.getField("terminalPos2");
             placedLength = polyline ? null : findField(wireClass, "placedLength");
@@ -541,42 +608,73 @@ public final class PowerGridWireRenderer implements LodPipelineHooks.Renderer {
             texture = entry.getMethod("texture");
         }
 
-        Source read(Entity entity) throws Exception {
+        boolean moving(Entity entity) throws IllegalAccessException {
+            return !polyline && (dynamic == null || dynamic.getType() != byte.class || dynamic.getByte(entity) != 0);
+        }
+
+        Source read(Entity entity, Entry cached) throws ReflectiveOperationException {
             Object entry = getWireEntry.invoke(entity);
             if (entry == null) return null;
             float width = ((Number) thickness.invoke(entry)).floatValue();
             int dye = ((Number) getColor.invoke(entity)).intValue();
-            String tex = String.valueOf(texture.invoke(entry));
-            int color = dye == -1 ? materialColor(tex) : dye;
-            if (polyline) return readPolyline(entity, width, color);
+            int color = dye == -1 ? materialColor(String.valueOf(texture.invoke(entry))) : dye;
+            if (polyline) return readPolyline(entity, width, color, cached);
             Vec3 a = (Vec3) terminal1.get(entity), b = (Vec3) terminal2.get(entity);
             if (a == null || b == null) return null;
             double length = ((Number) placedLength.get(entity)).doubleValue();
+            if (cached != null) {
+                Source old = cached.source;
+                if (old.shape == SHAPE_CATENARY && old.length == length && old.thickness == width && old.color == color
+                        && old.x1 == a.x && old.y1 == a.y && old.z1 == a.z
+                        && old.x2 == b.x && old.y2 == b.y && old.z2 == b.z) return old;
+            }
             return new Source(a.x, a.y, a.z, b.x, b.y, b.z, length, width, color);
         }
 
-        private Source readPolyline(Entity entity, float width, int color) throws Exception {
+        private Source readPolyline(Entity entity, float width, int color, Entry cached) throws ReflectiveOperationException {
             List<?> sourceSegments = (List<?>) segments.get(entity);
             if (sourceSegments == null || sourceSegments.isEmpty()
                     || sourceSegments.size() + 1 > MAX_POLYLINE_POINTS) return null;
-            double[] points = new double[(sourceSegments.size() + 1) * 3];
-            Vec3 current = entity.position();
-            points[0] = current.x; points[1] = current.y; points[2] = current.z;
+            int size = (sourceSegments.size() + 1) * 3;
+            double[] previous = cached == null ? null : cached.source.points;
+            boolean same = previous != null && previous.length == size;
+            double[] points = same ? previous : new double[size];
+            double x = entity.getX(), y = entity.getY(), z = entity.getZ();
+            if (same && (points[0] != x || points[1] != y || points[2] != z)) {
+                same = false;
+                points = new double[size];
+            }
+            if (!same) {
+                points[0] = x;
+                points[1] = y;
+                points[2] = z;
+            }
             double length = 0.0;
             int offset = 3;
             for (Object segment : sourceSegments) {
                 Direction direction = (Direction) pointDirection.get(segment);
                 double segmentLength = pointLength.getInt(segment) / 16.0;
-                current = current.add(direction.getStepX() * segmentLength,
-                        direction.getStepY() * segmentLength, direction.getStepZ() * segmentLength);
-                points[offset++] = current.x; points[offset++] = current.y; points[offset++] = current.z;
+                x += direction.getStepX() * segmentLength;
+                y += direction.getStepY() * segmentLength;
+                z += direction.getStepZ() * segmentLength;
+                if (same && (points[offset] != x || points[offset + 1] != y || points[offset + 2] != z)) {
+                    points = previous.clone();
+                    same = false;
+                }
+                if (!same) {
+                    points[offset] = x;
+                    points[offset + 1] = y;
+                    points[offset + 2] = z;
+                }
+                offset += 3;
                 length += Math.abs(segmentLength);
             }
-            return new Source(points[0], points[1], points[2], current.x, current.y, current.z,
+            if (same && cached.source.thickness == width && cached.source.color == color) return cached.source;
+            return new Source(points[0], points[1], points[2], x, y, z,
                     length, width, color, SHAPE_POLYLINE, points);
         }
 
-        private static Field findField(Class<?> type, String name) throws Exception {
+        private static Field findField(Class<?> type, String name) throws ReflectiveOperationException {
             for (Class<?> cursor = type; cursor != null; cursor = cursor.getSuperclass()) {
                 try {
                     Field field = cursor.getDeclaredField(name);
