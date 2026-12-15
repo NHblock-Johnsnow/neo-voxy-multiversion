@@ -57,6 +57,8 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     protected AbstractSectionRenderer<?,?> sectionRenderer;
 
     private final FullscreenBlit depthStencilSetup;
+    private final FullscreenBlit sentinelRestore;
+    private boolean nativeDepthActive;
 
     public final DepthFramebuffer fb;
 
@@ -79,6 +81,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         try {
             this.fb = new DepthFramebuffer(GL_DEPTH24_STENCIL8);
             this.depthStencilSetup = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/setup_stencil_depth.frag");
+            this.sentinelRestore = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/depth0.frag");
         } catch (RuntimeException | Error failure) {
             this.releaseBaseResources(new ExceptionCleanup(failure));
             throw failure;
@@ -151,7 +154,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         // the mismatched formats in this case is the d32 to d24s8
         glBindFramebuffer(GL30.GL_FRAMEBUFFER, targetFb);
 
-        //If pixel passes, update stencil to 0 and set depth to 0
+        // 原版地形写入模板值0，联动模型仍可在它前方绘制。
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_ALWAYS);
 
@@ -166,6 +169,14 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glBindTextureUnit(0, depthTexture);
         glBindSampler(0, DEPTH_SAMPLER);
         glUniform2f(1,((float)width)/srcWidth, ((float)height)/srcHeight);
+        this.nativeDepthActive = me.cortex.voxy.client.compat.LodPipelineHooks.needsVanillaDepth();
+        glUniform1i(2, this.nativeDepthActive ? 1 : 0);
+        if (this.nativeDepthActive) {
+            // 两个投影共用视图矩阵，只上传深度转换需要的两行。
+            var m = viewport.vanillaProjection.invert(INVERSE_MVP).mulLocal(viewport.projection);
+            glUniform4f(3, m.m02(), m.m12(), m.m22(), m.m32());
+            glUniform4f(4, m.m03(), m.m13(), m.m23(), m.m33());
+        }
         glDepthMask(true);
         glColorMask(false,false,false,false);
         this.depthStencilSetup.blit();
@@ -174,7 +185,24 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
         //Make voxy terrain render only where there isnt mc terrain
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        glStencilFunc(GL_EQUAL, 1, 0xFF);
+        glStencilFunc(GL_EQUAL, 1, 0x1);
+    }
+
+    protected final void restoreSentinelDepth() {
+        if (!this.nativeDepthActive) return;
+        this.fb.bind();
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
+        glDepthMask(true);
+        glColorMask(false, false, false, false);
+        glEnable(GL_STENCIL_TEST);
+        // 仅恢复原版像素，保留联动模型写入的模板值3和真实深度。
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        glStencilFunc(GL_EQUAL, 0, 0xFF);
+        this.sentinelRestore.blit();
+        glStencilFunc(GL_EQUAL, 1, 0x1);
+        glDepthFunc(this.properties.closerEqualDepthCompare());
+        glColorMask(true, true, true, true);
     }
 
     private static final long SCRATCH = MemoryUtil.nmemAlloc(4*4*4);
@@ -237,6 +265,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
     private void releaseBaseResources(ExceptionCleanup cleanup) {
         if (this.sectionRenderer != null) cleanup.run(this.sectionRenderer::free);
+        if (this.sentinelRestore != null) cleanup.run(this.sentinelRestore::delete);
         if (this.depthStencilSetup != null) cleanup.run(this.depthStencilSetup::delete);
         if (this.fb != null) cleanup.run(this.fb::free);
         cleanup.run(super::free0);

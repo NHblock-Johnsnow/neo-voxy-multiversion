@@ -1,10 +1,8 @@
 package me.cortex.voxy.client.core.rendering.util;
 
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.GlFence;
 import me.cortex.voxy.client.core.gl.GlPersistentMappedBuffer;
-import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.AllocationArena;
 import me.cortex.voxy.common.util.MemoryBuffer;
 
@@ -14,7 +12,6 @@ import java.util.Deque;
 import java.util.function.Consumer;
 
 import static me.cortex.voxy.common.util.AllocationArena.SIZE_LIMIT;
-import static org.lwjgl.opengl.GL11.glFinish;
 import static org.lwjgl.opengl.GL30C.GL_MAP_READ_BIT;
 import static org.lwjgl.opengl.GL42.GL_BUFFER_UPDATE_BARRIER_BIT;
 import static org.lwjgl.opengl.GL42.glMemoryBarrier;
@@ -30,17 +27,12 @@ public class DownloadStream {
     private final GlPersistentMappedBuffer downloadBuffer;
 
     private final Deque<DownloadFrame> frames = new ArrayDeque<>();
-    private final LongArrayList thisFrameAllocations = new LongArrayList();
-    private final Deque<DownloadData> downloadList = new ArrayDeque<>();
-    private final ArrayList<DownloadData> thisFrameDownloadList = new ArrayList<>();
+    private ArrayList<DownloadData> pending = new ArrayList<>();
 
     public DownloadStream(long size) {
         this.downloadBuffer = new GlPersistentMappedBuffer(size, GL_MAP_READ_BIT);//|GL_MAP_COHERENT_BIT
         this.allocationArena.setLimit(size);
     }
-
-    private long caddr = -1;
-    private long offset = 0;
 
     //Pulls the entire buffer from the gpu
     public void download(GlBuffer buffer, DownloadResultConsumer resultConsumer) {
@@ -58,76 +50,34 @@ public class DownloadStream {
     }
 
     public void download(GlBuffer buffer, long downloadOffset, long size, DownloadResultConsumer resultConsumer) {
-        if (size > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException();
+        if (size <= 0 || size > this.downloadBuffer.size() || downloadOffset < 0 || downloadOffset > buffer.size() - size) {
+            throw new IllegalArgumentException("Invalid download range");
         }
-        if (size <= 0) {
-            throw new IllegalArgumentException();
+        long addr = this.allocationArena.alloc((int) size);
+        if (addr == SIZE_LIMIT) this.commit();
+        // 只等待最早一帧，腾出足够空间就继续提交。
+        while (addr == SIZE_LIMIT && !this.frames.isEmpty()) {
+            this.frames.peekFirst().fence.await();
+            this.tick();
+            addr = this.allocationArena.alloc((int) size);
         }
-        if (downloadOffset+size > buffer.size()) {
-            throw new IllegalArgumentException();
-        }
+        if (addr == SIZE_LIMIT) throw new IllegalStateException("Download buffer full");
 
-        long addr;
-        if (this.caddr == -1 || !this.allocationArena.expand(this.caddr, (int) size)) {
-            this.caddr = this.allocationArena.alloc((int) size);//TODO: replace with allocFromLargest
-            if (this.caddr == SIZE_LIMIT) {
-                Logger.warn("Download stream full, preemptively committing, this could cause bad things to happen");
-                this.commit();
-                int attempts = 10;
-                while (--attempts != 0 && this.caddr == SIZE_LIMIT) {
-                    glFinish();
-                    this.tick();
-                    this.caddr = this.allocationArena.alloc((int) size);
-                }
-                if (this.caddr == SIZE_LIMIT) {
-                    throw new IllegalStateException("Could not allocate memory segment big enough for upload even after force flush");
-                }
-            }
-            this.thisFrameAllocations.add(this.caddr);
-            this.offset = size;
-            addr = this.caddr;
-        } else {//Could expand the allocation so just update it
-            addr = this.caddr + this.offset;
-            this.offset += size;
-        }
-
-        if (this.caddr + size > this.downloadBuffer.size()) {
-            throw new IllegalStateException();
-        }
-
-        this.downloadList.add(new DownloadData(buffer, addr, downloadOffset, size, resultConsumer));
-
-        //TODO: maybe not auto-commit
-        this.commit();
+        // 源缓冲可能立刻被覆盖，复制不能延迟到帧尾。
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glCopyNamedBufferSubData(buffer.id, this.downloadBuffer.id, downloadOffset, addr, size);
+        glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+        this.pending.add(new DownloadData(addr, size, resultConsumer));
     }
 
-
     public void commit() {
-        if (this.downloadList.isEmpty()) {
-            return;
-        }
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-        //Copies all the data from target buffers into the download stream
-        for (var entry : this.downloadList) {
-            glCopyNamedBufferSubData(entry.target.id, this.downloadBuffer.id, entry.targetOffset, entry.downloadStreamOffset, entry.size);
-        }
-        glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-        this.thisFrameDownloadList.addAll(this.downloadList);
-        this.downloadList.clear();
-
-        this.caddr = -1;
-        this.offset = 0;
+        if (this.pending.isEmpty()) return;
+        this.frames.add(new DownloadFrame(new GlFence(), this.pending));
+        this.pending = new ArrayList<>();
     }
 
     public void tick() {
         this.commit();
-        if (!this.thisFrameAllocations.isEmpty()) {
-            this.frames.add(new DownloadFrame(new GlFence(), new LongArrayList(this.thisFrameAllocations), new ArrayList<>(this.thisFrameDownloadList)));
-            this.thisFrameAllocations.clear();
-            this.thisFrameDownloadList.clear();
-        }
-
         while (!this.frames.isEmpty()) {
             //Since the ordering of frames is the ordering of the gl commands if we encounter an unsignaled fence
             // all the other fences should also be unsignaled
@@ -135,53 +85,39 @@ public class DownloadStream {
                 break;
             }
 
-            //Release all the allocations from the frame
             var frame = this.frames.pop();
-
-            //Apply all the callbacks
-            for (var data : frame.data) {
-                data.resultConsumer.consume(this.downloadBuffer.addr() + data.downloadStreamOffset, data.size);
+            try {
+                for (var data : frame.data) {
+                    data.resultConsumer.consume(this.downloadBuffer.addr() + data.downloadStreamOffset, data.size);
+                }
+            } finally {
+                this.release(frame);
             }
-
-            frame.allocations.forEach(this.allocationArena::free);
-            frame.fence.free();
         }
     }
 
-    //Synchonize force flushes everything
+    private void release(DownloadFrame frame) {
+        for (var data : frame.data) this.allocationArena.free(data.downloadStreamOffset);
+        frame.fence.free();
+    }
+
     public void waitDiscard() {
-        glFinish();
-        var fence = new GlFence();
-        glFinish();
-        while (!fence.signaled())
-            Thread.onSpinWait();
-        fence.free();
-        while (!this.frames.isEmpty()) {
-            var frame = this.frames.pop();
-            while (!frame.fence.signaled()) Thread.onSpinWait();
-            frame.allocations.forEach(this.allocationArena::free);
-            frame.fence.free();
-        }
+        this.commit();
+        if (this.frames.isEmpty()) return;
+        this.frames.peekLast().fence.await();
+        while (!this.frames.isEmpty()) this.release(this.frames.pop());
     }
 
     public void flushWaitClear() {
-        glFinish();
+        this.commit();
+        if (this.frames.isEmpty()) return;
+        this.frames.peekLast().fence.await();
         this.tick();
-        var fence = new GlFence();
-        glFinish();
-        while (!fence.signaled()) {
-            glFinish();
-            Thread.onSpinWait();
-        }
-        fence.free();
-        this.tick();
-        if (!this.frames.isEmpty()) {
-            throw new IllegalStateException();
-        }
+        if (!this.frames.isEmpty()) throw new IllegalStateException("Incomplete download");
     }
 
-    private record DownloadFrame(GlFence fence, LongArrayList allocations, ArrayList<DownloadData> data) {}
-    private record DownloadData(GlBuffer target, long downloadStreamOffset, long targetOffset, long size, DownloadResultConsumer resultConsumer) {}
+    private record DownloadFrame(GlFence fence, ArrayList<DownloadData> data) {}
+    private record DownloadData(long downloadStreamOffset, long size, DownloadResultConsumer resultConsumer) {}
 
 
     // Global download stream

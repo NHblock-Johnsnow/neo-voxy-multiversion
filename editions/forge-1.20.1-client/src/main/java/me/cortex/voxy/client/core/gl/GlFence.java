@@ -17,13 +17,6 @@ public class GlFence extends TrackedObject {
 
     public boolean signaled() {
         if (!this.signaled) {
-            /*
-            int ret = glClientWaitSync(this.fence, 0, 0);
-            if (ret == GL_ALREADY_SIGNALED || ret == GL_CONDITION_SATISFIED) {
-                this.signaled = true;
-            } else if (ret != GL_TIMEOUT_EXPIRED) {
-                throw new IllegalStateException("Poll for fence failed, glError: " + glGetError());
-            }*/
             MemoryUtil.memPutInt(SCRATCH, -1);
             nglGetSynciv(this.fence, GL_SYNC_STATUS, 1, 0, SCRATCH);
             int val = MemoryUtil.memGetInt(SCRATCH);
@@ -34,6 +27,14 @@ public class GlFence extends TrackedObject {
             }
         }
         return this.signaled;
+    }
+
+    public void await() {
+        while (!this.signaled) {
+            int status = glClientWaitSync(this.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100_000_000L);
+            if (status == GL_WAIT_FAILED) throw new IllegalStateException("GPU fence wait failed");
+            this.signaled = status != GL_TIMEOUT_EXPIRED;
+        }
     }
 
     @Override

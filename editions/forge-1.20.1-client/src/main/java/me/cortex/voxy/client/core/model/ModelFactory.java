@@ -705,7 +705,7 @@ public class ModelFactory {
         modelFlags |= leafModel ? 128 : 0;
         modelFlags |= fluidHeight << 8;
         modelFlags |= isFluid ? (1 << 12) : 0;
-        modelFlags |= me.cortex.voxy.client.compat.distant.TrackLodReplacement.isTrack(blockState) ? (1 << 13) : 0;
+        modelFlags |= entry.trackModel() ? (1 << 13) : 0;
 
         //modelFlags |= blockRenderLayer == RenderLayer.getSolid()?0:1;// should discard alpha
         MemoryUtil.memPutInt(uploadPtr, modelFlags); uploadPtr += 4;

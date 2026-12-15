@@ -4,6 +4,10 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.simibubi.create.content.contraptions.AbstractContraptionEntity;
 import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.LiveHandoffState;
+import dev.engine_room.flywheel.api.visualization.VisualizationManager;
+import net.minecraftforge.event.entity.EntityJoinLevelEvent;
+import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
 import me.cortex.voxy.client.compat.distant.DistantBlockShader;
 import me.cortex.voxy.client.compat.distant.DistantMesh;
 import me.cortex.voxy.client.compat.distant.DistantVertexCapture;
@@ -34,9 +38,12 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
 
 public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
     public static final DistantCreateRenderer INSTANCE = new DistantCreateRenderer();
+    // 区分临时失败和确实没有可绘制面的模型。
+    private static final DistantMesh.Built BAKE_FAILED = new DistantMesh.Built(null, null);
     private static final PoseStack POSE = new PoseStack();
     private final Map<UUID, Snapshot> snapshots = new HashMap<>();
-    private ResourceKey<Level> dimension;
+    private final java.util.ArrayList<AbstractContraptionEntity> liveEntities = new java.util.ArrayList<>();
+    private long frameTime;
     private long maintenanceTick;
     private int resourceGeneration;
     private int remainingBuilds;
@@ -70,7 +77,9 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         long retryAfterTick;
         long lastSeen;
         boolean train;
+        final LiveHandoffState handoff = new LiveHandoffState();
         boolean live;
+        long liveTick;
         int entityId = -1;
         int light = net.minecraft.client.renderer.LightTexture.FULL_BRIGHT;
         long lightSampledAt;
@@ -89,6 +98,25 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
     private DistantCreateRenderer() {}
 
     @SubscribeEvent
+    public void beginFrame(TickEvent.RenderTickEvent event) {
+        if (event.phase == TickEvent.Phase.START) this.frameTime = System.nanoTime();
+    }
+
+    @SubscribeEvent(priority = net.minecraftforge.eventbus.api.EventPriority.LOWEST)
+    public void onJoin(EntityJoinLevelEvent event) {
+        if (event.getLevel() == this.snapshotLevel && event.getEntity() instanceof AbstractContraptionEntity entity) {
+            this.liveEntities.add(entity);
+        }
+    }
+
+    @SubscribeEvent
+    public void onLeave(EntityLeaveLevelEvent event) {
+        if (event.getLevel() == this.snapshotLevel && event.getEntity() instanceof AbstractContraptionEntity entity) {
+            this.liveEntities.remove(entity);
+        }
+    }
+
+    @SubscribeEvent
     public void tick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END || this.updating) return;
         this.updating = true;
@@ -104,13 +132,15 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         var level = mc.level;
         if (mc.level == null || !VoxyConfig.CONFIG.isRenderingEnabled()
                 || (!VoxyConfig.CONFIG.distantContraptions && !VoxyConfig.CONFIG.distantTrains)) {
-            this.clear();
+            if (this.snapshotLevel != null) this.clear();
             return;
         }
         if (level != this.snapshotLevel) {
             this.clear();
             this.snapshotLevel = level;
-            this.dimension = level.dimension();
+            for (var entity : level.entitiesForRendering()) {
+                if (entity instanceof AbstractContraptionEntity contraption) this.liveEntities.add(contraption);
+            }
             this.restorePending = true;
         }
 
@@ -132,22 +162,22 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         this.maintenanceTick++;
         this.remainingBuilds = 2;
         long now = System.currentTimeMillis();
-        var seen = new HashSet<UUID>();
-        for (var entity : level.entitiesForRendering()) {
-            if (!(entity instanceof AbstractContraptionEntity contraptionEntity)) continue;
+        for (int i = 0; i < this.liveEntities.size(); i++) {
+            var contraptionEntity = this.liveEntities.get(i);
+            if (contraptionEntity.isRemoved()) continue;
             var contraption = contraptionEntity.getContraption();
             if (contraption == null || contraption.getBlocks().isEmpty()) continue;
             UUID id = snapshotId(contraptionEntity);
-            seen.add(id);
             if (this.restorePending) this.restoreObserved.add(id);
             Snapshot snapshot = this.snapshots.computeIfAbsent(id, ignored -> new Snapshot());
-            snapshot.train = entity instanceof CarriageContraptionEntity;
+            snapshot.train = contraptionEntity instanceof CarriageContraptionEntity;
+            snapshot.liveTick = this.maintenanceTick;
             snapshot.live = true;
-            snapshot.x = entity.getX();
-            snapshot.y = entity.getY();
-            snapshot.z = entity.getZ();
+            snapshot.x = contraptionEntity.getX();
+            snapshot.y = contraptionEntity.getY();
+            snapshot.z = contraptionEntity.getZ();
             snapshot.lastSeen = now;
-            snapshot.entityId = entity.getId();
+            snapshot.entityId = contraptionEntity.getId();
             if (now - snapshot.lightSampledAt >= 1000) {
                 snapshot.light = sampleLight(mc.level, snapshot.x, snapshot.y, snapshot.z);
                 snapshot.lightSampledAt = now;
@@ -174,7 +204,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             if (meshChanged) this.save(level, id, snapshot);
         }
 
-        IntegratedContraptionTracker.update(mc, this.snapshots, seen);
+        IntegratedContraptionTracker.update(mc, this.snapshots);
         if (!this.isCurrentUpdate(level, generation)) return;
         this.rebuildQueuedSources(level);
         if (!this.isCurrentUpdate(level, generation)) return;
@@ -184,18 +214,15 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         var camera = mc.gameRenderer.getMainCamera().getPosition();
         this.snapshots.entrySet().removeIf(entry -> {
             Snapshot snapshot = entry.getValue();
-            if (seen.contains(entry.getKey())) return false;
+            if (snapshot.liveTick == INSTANCE.maintenanceTick) return false;
             if (snapshot.live) this.save(mc.level, entry.getKey(), snapshot);
             snapshot.live = false;
             double dx = snapshot.x - camera.x;
             double dy = snapshot.y - camera.y;
             double dz = snapshot.z - camera.z;
-            if (now - snapshot.lastSeen >= 2000 && dx * dx + dy * dy + dz * dz < reachSq) {
-                if (snapshot.mesh != null) snapshot.mesh.free();
-                return true;
-            }
+            double distanceSq = dx * dx + dy * dy + dz * dz;
             double max = distanceFor(snapshot) + 32.0;
-            if (dx * dx + dy * dy + dz * dz > max * max) {
+            if (distanceSq > max * max || now - snapshot.lastSeen >= 2000 && distanceSq < reachSq) {
                 if (snapshot.mesh != null) snapshot.mesh.free();
                 return true;
             }
@@ -211,21 +238,27 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         }
         CreateSnapshotStore.flush();
         this.clear();
-        this.dimension = null;
+    }
+
+    @Override
+    public boolean needsVanillaDepth() {
+        return this.hasContent();
+    }
+
+    @Override
+    public boolean hasContent() {
+        return !this.snapshots.isEmpty();
     }
 
     @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         var mc = Minecraft.getInstance();
-        if (mc.level == null || mc.level != this.snapshotLevel
-                || !mc.level.dimension().equals(this.dimension) || this.snapshots.isEmpty()
+        if (mc.level == null || mc.level != this.snapshotLevel || this.snapshots.isEmpty()
                 || !VoxyConfig.CONFIG.isRenderingEnabled()) return;
         double vanilla = Math.max(16.0, mc.options.getEffectiveRenderDistance() * 16.0);
-        double vanillaSq = vanilla * vanilla;
-        boolean bound = false;
-        Matrix4f transform = new Matrix4f();
+        var camera = mc.gameRenderer.getMainCamera().getPosition();
+        Matrix4f transform = null;
         Matrix4f liveLocal = new Matrix4f();
-        pipeline.setupAndBindOpaque(viewport);
         for (var entry : this.snapshots.entrySet()) {
             Snapshot snapshot = entry.getValue();
             if (snapshot.train && !VoxyConfig.CONFIG.distantTrains
@@ -234,17 +267,20 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             double worldY = snapshot.y;
             double worldZ = snapshot.z;
             Matrix4f local = snapshot.local;
-            var entity = snapshot.entityId < 0 ? null : mc.level.getEntity(snapshot.entityId);
-            if (!(entity instanceof AbstractContraptionEntity candidate)
-                    || !snapshotId(candidate).equals(entry.getKey())) entity = null;
-            if (entity instanceof AbstractContraptionEntity contraptionEntity && !entity.isRemoved()) {
+            var candidate = snapshot.entityId < 0 ? null : mc.level.getEntity(snapshot.entityId);
+            var entity = candidate instanceof AbstractContraptionEntity live && !live.isRemoved()
+                    && snapshotId(live).equals(entry.getKey()) ? live : null;
+            double max = distanceFor(snapshot);
+            if (entity != null) {
+                double distance = entity.position().distanceToSqr(camera);
+                if (distance > max * max || liveOwns(snapshot, entity, distance, vanilla)) continue;
                 float partial = mc.getFrameTime();
                 worldX = net.minecraft.util.Mth.lerp(partial, entity.xOld, entity.getX());
                 worldY = net.minecraft.util.Mth.lerp(partial, entity.yOld, entity.getY());
                 worldZ = net.minecraft.util.Mth.lerp(partial, entity.zOld, entity.getZ());
                 POSE.pushPose();
                 try {
-                    contraptionEntity.applyLocalTransforms(POSE, partial);
+                    entity.applyLocalTransforms(POSE, partial);
                     local = liveLocal.set(POSE.last().pose());
                 } catch (Throwable ignored) {
                 } finally {
@@ -272,18 +308,18 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             double dx = worldX - viewport.cameraX;
             double dy = worldY - viewport.cameraY;
             double dz = worldZ - viewport.cameraZ;
-            double distanceSq = dx * dx + dy * dy + dz * dz;
-            double max = distanceFor(snapshot);
-            boolean liveOwns = entity instanceof AbstractContraptionEntity
-                    && !entity.isRemoved()
-                    && (!(entity instanceof CarriageContraptionEntity carriage) || carriage.validForRender);
-            if (liveOwns && distanceSq < vanillaSq || distanceSq > max * max) continue;
+            if (entity == null) {
+                if (snapshot.train) snapshot.handoff.update(this.frameTime, this.frameTime, false);
+                if (dx * dx + dy * dy + dz * dz > max * max) continue;
+            }
             if (snapshot.resourceGeneration != this.resourceGeneration) {
                 this.requestRebuild(entry.getKey(), snapshot);
                 continue;
             }
             if (snapshot.mesh == null) continue;
-            if (!bound) {
+            if (transform == null) {
+                transform = new Matrix4f();
+                pipeline.setupAndBindOpaque(viewport);
                 DistantBlockShader.get(pipeline, true).bind();
                 DistantBlockShader.bindTextures();
                 glEnable(GL_DEPTH_TEST);
@@ -294,7 +330,6 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 glEnable(GL_STENCIL_TEST);
                 glStencilFunc(GL_ALWAYS, 3, 0xFF);
                 glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-                bound = true;
             }
             transform.set(viewport.MVP).translate((float) dx, (float) dy, (float) dz).mul(local);
             DistantBlockShader.uploadTransform(transform);
@@ -304,10 +339,10 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 renderBogeys(snapshot, viewport, transform);
             }
         }
-        if (bound) {
+        if (transform != null) {
             glBindVertexArray(0);
             glUseProgram(0);
-            glStencilFunc(GL_EQUAL, 1, 0xFF);
+            glStencilFunc(GL_EQUAL, 1, 0x1);
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         }
     }
@@ -316,7 +351,6 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                                          net.minecraft.world.phys.Vec3 camera) {
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != INSTANCE.snapshotLevel || entity.level() != mc.level || entity.isRemoved()
-                || !mc.level.dimension().equals(INSTANCE.dimension)
                 || !VoxyConfig.CONFIG.isRenderingEnabled()) return false;
         Snapshot snapshot = INSTANCE.snapshots.get(snapshotId(entity));
         if (snapshot == null || snapshot.mesh == null || snapshot.resourceGeneration != INSTANCE.resourceGeneration) return false;
@@ -324,7 +358,22 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         double reach = Math.max(16.0, mc.options.getEffectiveRenderDistance() * 16.0);
         double max = distanceFor(snapshot);
         double distanceSq = entity.position().distanceToSqr(camera);
-        return distanceSq >= reach * reach && distanceSq <= max * max;
+        return distanceSq <= max * max && !liveOwns(snapshot, entity, distanceSq, reach);
+    }
+
+    private static boolean liveOwns(Snapshot snapshot, AbstractContraptionEntity entity, double distanceSq, double reach) {
+        if (!(entity instanceof CarriageContraptionEntity train)) return distanceSq <= reach * reach;
+        var handoff = snapshot.handoff;
+        long frame = INSTANCE.frameTime;
+        if (handoff.evaluated(frame)) return handoff.liveOwns();
+        double range = Math.min(224.0, reach);
+        if (handoff.reacquiring()) range = Math.max(16.0, range - 16.0);
+        boolean ready = distanceSq <= range * range && train.isAlive() && train.getContraption() != null
+                && train.validForRender && !train.firstPositionUpdate
+                && (VisualizationManager.supportsVisualization(train.level())
+                    ? FlywheelVisuals.hasVisual(train)
+                    : Minecraft.getInstance().levelRenderer.isChunkCompiled(train.blockPosition()));
+        return handoff.update(frame, frame, ready);
     }
 
     private static double distanceFor(Snapshot snapshot) {
@@ -335,7 +384,9 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
 
     private static UUID snapshotId(AbstractContraptionEntity entity) {
         if (entity instanceof CarriageContraptionEntity carriage && carriage.trainId != null) {
-            return IntegratedContraptionTracker.carriageId(carriage.trainId, carriage.carriageIndex);
+            return carriage instanceof CarriageSnapshotId cache
+                    ? cache.voxy$snapshotId(carriage.trainId, carriage.carriageIndex)
+                    : CarriageSnapshotId.create(carriage.trainId, carriage.carriageIndex);
         }
         return entity.getUUID();
     }
@@ -436,7 +487,8 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
 
     private void rebuildQueuedSources(net.minecraft.client.multiplayer.ClientLevel level) {
         long generation = this.snapshotGeneration;
-        while (this.isCurrentUpdate(level, generation) && !this.rebuildQueue.isEmpty() && this.takeMeshBudget()) {
+        int checks = 16;
+        while (this.remainingBuilds > 0 && !this.rebuildQueue.isEmpty() && checks-- > 0 && this.isCurrentUpdate(level, generation)) {
             var pending = this.rebuildQueue.removeFirst();
             Snapshot snapshot = pending.snapshot();
             snapshot.rebuildQueued = false;
@@ -444,6 +496,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                     || snapshot.meshSource == null && (snapshot.mesh != null || snapshot.meshBytes == null)
                     || snapshot.resourceGeneration == this.resourceGeneration
                     || this.maintenanceTick < snapshot.retryAfterTick) continue;
+            this.remainingBuilds--;
             if (rebuildFromSource(snapshot, pending.id(), level, generation) && snapshot.meshSource != null) {
                 this.save(level, pending.id(), snapshot);
             }
@@ -459,14 +512,14 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                     : snapshot.meshSource.bake(level);
         } catch (Throwable failure) {
             me.cortex.voxy.common.Logger.error("Rebuilding stored Create contraption", failure);
-            replacement = new DistantMesh.Built(null, null);
+            replacement = BAKE_FAILED;
         }
         if (!INSTANCE.isCurrentSnapshot(snapshot, id, level, generation)) {
             if (replacement.mesh() != null) replacement.mesh().free();
             return false;
         }
         boolean changed = replaceMesh(snapshot, replacement, snapshot.signature);
-        snapshot.failedResourceGeneration = changed ? -1 : INSTANCE.resourceGeneration;
+        snapshot.failedResourceGeneration = changed || replacement == BAKE_FAILED ? -1 : INSTANCE.resourceGeneration;
         return changed;
     }
 
@@ -486,7 +539,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         } catch (Throwable failure) {
             if (!isCurrentLiveSource(entity, contraption, revision)) return false;
             me.cortex.voxy.common.Logger.error("Capturing Create contraption source", failure);
-            return publishMesh(snapshot, new DistantMesh.Built(null, null), signature, id, level, generation);
+            return publishMesh(snapshot, BAKE_FAILED, signature, id, level, generation);
         }
         // 捕获与烘焙间的内容变化不能把不同版本的来源和网格一起保存。
         if (!isCurrentLiveSource(entity, contraption, revision)) {
@@ -523,7 +576,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             replacement = bakeRemote(blocks);
         } catch (Throwable failure) {
             me.cortex.voxy.common.Logger.error("Capturing remote Create carriage source", failure);
-            return publishMesh(snapshot, new DistantMesh.Built(null, null), signature, id, level, generation);
+            return publishMesh(snapshot, BAKE_FAILED, signature, id, level, generation);
         }
         if (!publishMesh(snapshot, replacement, signature, id, level, generation)) return false;
         snapshot.meshSource = source;
@@ -563,7 +616,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
     private static boolean replaceMesh(Snapshot snapshot, DistantMesh.Built replacement, long signature) {
         if (replacement.mesh() == null) {
             snapshot.failedSignature = signature;
-            snapshot.retryAfterTick = INSTANCE.maintenanceTick + 20;
+            snapshot.retryAfterTick = replacement == BAKE_FAILED ? INSTANCE.maintenanceTick + 20 : Long.MAX_VALUE;
             return false;
         }
         DistantMesh previous = snapshot.mesh;
@@ -571,6 +624,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         snapshot.meshBytes = replacement.bytes();
         snapshot.signature = signature;
         snapshot.resourceGeneration = INSTANCE.resourceGeneration;
+        snapshot.failedResourceGeneration = -1;
         snapshot.retryAfterTick = 0;
         if (previous != null) previous.free();
         return true;
@@ -592,7 +646,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             return builder.buildPersistent();
         } catch (Throwable failure) {
             me.cortex.voxy.common.Logger.error("Capturing distant Create contraption", failure);
-            return new DistantMesh.Built(null, null);
+            return BAKE_FAILED;
         } finally {
             builder.discard();
         }
@@ -610,7 +664,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             return builder.buildPersistent();
         } catch (Throwable failure) {
             me.cortex.voxy.common.Logger.error("Baking distant Create carriage", failure);
-            return new DistantMesh.Built(null, null);
+            return BAKE_FAILED;
         } finally {
             builder.discard();
         }
@@ -702,6 +756,8 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             final net.minecraft.server.MinecraftServer server;
             final java.util.concurrent.ConcurrentHashMap<UUID, Track> tracks = new java.util.concurrent.ConcurrentHashMap<>();
             final java.util.concurrent.atomic.AtomicBoolean pending = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.ArrayList<UUID> structureIds = new java.util.ArrayList<>();
+            final HashSet<UUID> sampledCarriages = new HashSet<>();
             final Map<UUID, ShapeSource> shapeSources = new HashMap<>();
             volatile long ticks;
             int remainingShapeBuilds;
@@ -715,7 +771,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         private static final SamplingSession INACTIVE_SESSION = new SamplingSession(null);
         private static volatile SamplingSession session = INACTIVE_SESSION;
 
-        static void update(Minecraft mc, Map<UUID, Snapshot> snapshots, java.util.Set<UUID> seen) {
+        static void update(Minecraft mc, Map<UUID, Snapshot> snapshots) {
             var level = mc.level;
             long generation = INSTANCE.snapshotGeneration;
             var server = mc.getSingleplayerServer();
@@ -723,10 +779,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             if (sampling.server != server) {
                 session = sampling = new SamplingSession(server);
             }
-            if (server != null && ++sampling.ticks % 5 == 0 && !sampling.pending.get()) {
-                UUID[] ids = snapshots.keySet().toArray(UUID[]::new);
-                scheduleSample(sampling, ids);
-            }
+            if (server != null && ++sampling.ticks % 5 == 0) scheduleSample(sampling, snapshots);
 
             long now = System.nanoTime();
             long nowMs = System.currentTimeMillis();
@@ -750,7 +803,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                     snapshot.bogeyReceivedNanos = current.receivedNanos();
                     snapshot.bogeyIntervalNanos = track.intervalNanos;
                 }
-                if (seen.contains(entry.getKey())) return false;
+                if (snapshot.liveTick == INSTANCE.maintenanceTick) return false;
                 boolean meshChanged = false;
                 RemoteShape shape = track.shape;
                 long signature = shape == null ? 0 : INSTANCE.meshSignature(snapshot, shape, shape.signature());
@@ -801,9 +854,15 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             });
         }
 
-        private static void scheduleSample(SamplingSession sampling, UUID[] ids) {
+        private static void scheduleSample(SamplingSession sampling, Map<UUID, Snapshot> snapshots) {
             if (!sampling.pending.compareAndSet(false, true)) return;
             try {
+                // 车厢使用合成 ID，由铁路网络单独采样。任务结束前不复用列表。
+                var ids = sampling.structureIds;
+                ids.clear();
+                for (var entry : snapshots.entrySet()) {
+                    if (!entry.getValue().train) ids.add(entry.getKey());
+                }
                 sampling.server.execute(() -> {
                     try {
                         if (session != sampling) return;
@@ -824,7 +883,8 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                             }
                         }
                         sampling.remainingShapeBuilds = 2;
-                        var sampledCarriages = new java.util.HashSet<UUID>();
+                        var sampledCarriages = sampling.sampledCarriages;
+                        sampledCarriages.clear();
                         for (var level : server.getAllLevels()) {
                             if (session != sampling) return;
                             var railways = com.simibubi.create.Create.RAILWAYS.sided(level);
@@ -834,7 +894,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                                     var carriageData = train.carriages.get(carriageIndex);
                                     var dimensional = carriageData.getDimensionalIfPresent(level.dimension());
                                     if (dimensional == null || dimensional.positionAnchor == null) continue;
-                                    UUID id = carriageId(train.id, carriageIndex);
+                                    UUID id = CarriageSnapshotId.create(train.id, carriageIndex);
                                     if (!sampledCarriages.add(id)) continue;
                                     RemoteShape shape = shapeFor(sampling, level, carriageData, id);
                                     var leading = dimensional.rotationAnchors.getFirst();
@@ -920,11 +980,6 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 if (bogeyInfo != null) track.bogeyInfo = bogeyInfo;
                 return track;
             });
-        }
-
-        static UUID carriageId(UUID trainId, int carriageIndex) {
-            return UUID.nameUUIDFromBytes((trainId + ":" + carriageIndex)
-                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
 
         private static List<BogeyInfo> bogeyInfo(com.simibubi.create.content.trains.entity.Carriage carriage) {
@@ -1037,8 +1092,8 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         for (Snapshot snapshot : this.snapshots.values()) {
             if (snapshot.mesh != null) snapshot.mesh.free();
         }
+        this.liveEntities.clear();
         this.snapshots.clear();
-        this.dimension = null;
         this.snapshotLevel = null;
         this.restorePending = false;
     }

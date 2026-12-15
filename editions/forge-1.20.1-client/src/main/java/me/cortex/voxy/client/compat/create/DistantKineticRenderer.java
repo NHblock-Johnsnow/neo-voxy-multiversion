@@ -2,6 +2,8 @@ package me.cortex.voxy.client.compat.create;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
 import me.cortex.voxy.client.compat.distant.DistantBlockShader;
 import me.cortex.voxy.client.compat.distant.DistantMesh;
@@ -14,10 +16,9 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.level.ChunkEvent;
@@ -25,8 +26,6 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import org.joml.Matrix4f;
 
 import java.util.ArrayDeque;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 
 import static org.lwjgl.opengl.GL11C.*;
@@ -37,17 +36,18 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     private static final int CAPTURES_PER_TICK = 2;
     public static final DistantKineticRenderer INSTANCE = new DistantKineticRenderer();
     private static final ThreadLocal<Boolean> CAPTURING = ThreadLocal.withInitial(() -> false);
-    private final Map<Long, Snapshot> snapshots = new HashMap<>();
-    private final Map<Long, dev.engine_room.flywheel.api.visual.BlockEntityVisual<?>> hiddenVisuals = new HashMap<>();
-    private final java.util.Set<Long> invalidated = new HashSet<>();
+    private final Long2ObjectOpenHashMap<Snapshot> snapshots = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<dev.engine_room.flywheel.api.visual.BlockEntityVisual<?>> hiddenVisuals = new Long2ObjectOpenHashMap<>();
+    private final LongOpenHashSet invalidated = new LongOpenHashSet();
     private final Map<KineticBlockEntity, FailedCapture> failedCaptures =
             new com.google.common.collect.MapMaker().weakKeys().makeMap();
-    private ResourceKey<Level> dimension;
     private ClientLevel snapshotLevel;
     private long snapshotGeneration;
     private CreateSnapshotStore.Load<CreateSnapshotStore.Kinetic> restoreLoad;
     private CreateSnapshotStore.Kinetic pendingRestore;
-    private final java.util.Set<Long> restoreObserved = new HashSet<>();
+    private final LongOpenHashSet restoreObserved = new LongOpenHashSet();
+    private final Long2ObjectOpenHashMap<LevelChunk> scannedChunks = new Long2ObjectOpenHashMap<>(8);
+    private final BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
     private int scanCursor;
     private long captureTick;
     private int captureBudget = CAPTURES_PER_TICK;
@@ -83,13 +83,11 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     public static boolean shouldCullLive(BlockPos pos, net.minecraft.world.phys.Vec3 camera) {
         var mc = Minecraft.getInstance();
         var cfg = VoxyConfig.CONFIG;
-        if (mc.level == null || mc.level != INSTANCE.snapshotLevel || !mc.level.dimension().equals(INSTANCE.dimension)
+        if (mc.level == null || mc.level != INSTANCE.snapshotLevel
                 || !cfg.isRenderingEnabled() || !cfg.distantKinetics) return false;
-        Snapshot snapshot = INSTANCE.snapshots.get(pos.asLong());
-        if (snapshot == null || snapshot.mesh == null) return false;
+        if (!INSTANCE.snapshots.containsKey(pos.asLong())) return false;
         double min = Math.max(16.0, mc.options.getEffectiveRenderDistance() * 16.0);
-        double max = cfg.distantKineticMaxChunks == 0
-                ? cfg.getLodRenderDistanceBlocks() : cfg.distantKineticMaxChunks * 16.0;
+        double max = maxDistance();
         double distanceSq = pos.distToCenterSqr(camera.x, camera.y, camera.z);
         return distanceSq >= min * min && distanceSq <= max * max;
     }
@@ -101,6 +99,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         try {
             this.updateSnapshots();
         } finally {
+            this.scannedChunks.clear();
             this.updating = false;
         }
     }
@@ -110,29 +109,28 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         this.captureBudget = CAPTURES_PER_TICK;
         var mc = Minecraft.getInstance();
         if (mc.level == null || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantKinetics) {
-            this.clear();
+            if (this.snapshotLevel != null) this.clear();
             return;
         }
         var level = mc.level;
         if (level != this.snapshotLevel) {
             this.clear();
             this.snapshotLevel = level;
-            this.dimension = level.dimension();
             this.restoreLoad = CreateSnapshotStore.loadKinetics(level);
         }
         long generation = this.snapshotGeneration;
         int radius = mc.options.getEffectiveRenderDistance() + 1;
         int side = radius * 2 + 1;
-        int centerX = BlockPos.containing(mc.gameRenderer.getMainCamera().getPosition()).getX() >> 4;
-        int centerZ = BlockPos.containing(mc.gameRenderer.getMainCamera().getPosition()).getZ() >> 4;
-        var scannedChunks = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<LevelChunk>(8);
+        Vec3 camera = mc.gameRenderer.getMainCamera().getPosition();
+        int centerX = net.minecraft.util.Mth.floor(camera.x) >> 4;
+        int centerZ = net.minecraft.util.Mth.floor(camera.z) >> 4;
         int scanned = 0;
         if (this.pendingChunk != null) {
             LevelChunk chunk = this.pendingChunk;
             var pos = chunk.getPos();
             if (level.getChunkSource().getChunk(pos.x, pos.z, false) == chunk) {
                 this.captureChunk(level, chunk, false);
-                scannedChunks.put(pos.toLong(), chunk);
+                this.scannedChunks.put(pos.toLong(), chunk);
                 scanned++;
             } else {
                 this.pendingChunk = null;
@@ -145,37 +143,40 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
             int cx = centerX + index % side - radius;
             int cz = centerZ + index / side - radius;
             LevelChunk chunk = mc.level.getChunkSource().getChunk(cx, cz, false);
-            if (chunk != null) {
+            if (chunk != null && (scanned == 0 || this.scannedChunks.get(chunk.getPos().toLong()) != chunk)) {
                 this.captureChunk(level, chunk, false);
-                scannedChunks.put(chunk.getPos().toLong(), chunk);
+                this.scannedChunks.put(chunk.getPos().toLong(), chunk);
             }
             if (!this.isCurrentCapture(level, generation)) return;
         }
-        this.pruneScannedChunks(level, scannedChunks);
-        this.restore(level);
-        if (!this.isCurrentCapture(level, generation)) return;
-        var camera = mc.gameRenderer.getMainCamera().getPosition();
-        double max = (VoxyConfig.CONFIG.distantKineticMaxChunks == 0
-                ? VoxyConfig.CONFIG.getLodRenderDistanceBlocks()
-                : VoxyConfig.CONFIG.distantKineticMaxChunks * 16.0) + 32.0;
-        double maxSq = max * max;
-        this.snapshots.entrySet().removeIf(entry -> {
-            Snapshot snapshot = entry.getValue();
-            double dx = snapshot.x + 0.5 - camera.x;
-            double dy = snapshot.y + 0.5 - camera.y;
-            double dz = snapshot.z + 0.5 - camera.z;
-            if (dx * dx + dy * dy + dz * dz <= maxSq) return false;
-            snapshot.mesh.free();
-            this.invalidated.remove(entry.getKey());
-            return true;
-        });
-        this.syncFlywheelVisibility(mc);
+        double max = maxDistance();
+        double keep = max + 32.0;
+        double keepSq = keep * keep;
+        this.prune(level, camera, keepSq);
+        this.restore(level, camera, keepSq);
+        if (!this.isCurrentCapture(level, generation) || this.snapshots.isEmpty()) return;
+        double min = Math.max(16.0, mc.options.getEffectiveRenderDistance() * 16.0);
+        this.syncFlywheelVisibility(mc, camera, min * min, max * max);
+    }
+
+    private static double maxDistance() {
+        var cfg = VoxyConfig.CONFIG;
+        return cfg.distantKineticMaxChunks == 0
+                ? cfg.getLodRenderDistanceBlocks() : cfg.distantKineticMaxChunks * 16.0;
+    }
+
+    private static double distanceSq(Snapshot snapshot, Vec3 camera) {
+        double dx = snapshot.x + 0.5 - camera.x;
+        double dy = snapshot.y + 0.5 - camera.y;
+        double dz = snapshot.z + 0.5 - camera.z;
+        return dx * dx + dy * dy + dz * dz;
     }
 
     @SubscribeEvent
     public void chunkUnload(ChunkEvent.Unload event) {
         var mc = Minecraft.getInstance();
-        if (mc.level != null && event.getLevel() == mc.level && event.getChunk() instanceof LevelChunk chunk) {
+        if (mc.level != null && mc.level == this.snapshotLevel && event.getLevel() == mc.level
+                && event.getChunk() instanceof LevelChunk chunk) {
             this.captureChunk(mc.level, chunk, true);
         }
     }
@@ -183,7 +184,6 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     @SubscribeEvent
     public void logout(ClientPlayerNetworkEvent.LoggingOut event) {
         this.clear();
-        this.dimension = null;
     }
 
     private void captureChunk(ClientLevel level, LevelChunk chunk, boolean unloading) {
@@ -263,24 +263,29 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         if (deferred) this.pendingChunk = null;
     }
 
-    private void pruneScannedChunks(ClientLevel level,
-                                   it.unimi.dsi.fastutil.longs.Long2ObjectMap<LevelChunk> scannedChunks) {
-        if (scannedChunks.isEmpty()) return;
-        var pos = new BlockPos.MutableBlockPos();
-        // 本 tick 的已扫描区块共用一次清理，避免每个区块重扫全部历史。
-        this.snapshots.entrySet().removeIf(entry -> {
+    private boolean hasKinetic(ClientLevel level, LevelChunk chunk, Snapshot snapshot) {
+        var be = chunk.getBlockEntities().get(this.probe.set(snapshot.x, snapshot.y, snapshot.z));
+        return be instanceof KineticBlockEntity && be.getLevel() == level;
+    }
+
+    private void prune(ClientLevel level, Vec3 camera, double keepSq) {
+        var entries = this.snapshots.long2ObjectEntrySet().fastIterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
             Snapshot snapshot = entry.getValue();
-            long chunkKey = net.minecraft.world.level.ChunkPos.asLong(snapshot.x >> 4, snapshot.z >> 4);
-            LevelChunk chunk = scannedChunks.get(chunkKey);
-            if (chunk == null) return false;
-            var be = chunk.getBlockEntities().get(pos.set(snapshot.x, snapshot.y, snapshot.z));
-            if (be instanceof KineticBlockEntity && be.getLevel() == level) return false;
+            long key = entry.getLongKey();
+            var chunk = this.scannedChunks.get(net.minecraft.world.level.ChunkPos.asLong(snapshot.x >> 4, snapshot.z >> 4));
+            if (chunk != null && !this.hasKinetic(level, chunk, snapshot)) {
+                // 仅确认方块消失时删除磁盘记录，超距只回收显存。
+                if (this.restoreLoad != null) this.restoreObserved.add(key);
+                CreateSnapshotStore.removeKinetic(level, key);
+            } else if (distanceSq(snapshot, camera) <= keepSq) continue;
+            var hidden = this.hiddenVisuals.remove(key);
+            if (hidden != null) setVisible(hidden, true);
             snapshot.mesh.free();
-            this.invalidated.remove(entry.getKey());
-            if (this.restoreLoad != null) this.restoreObserved.add(entry.getKey());
-            CreateSnapshotStore.removeKinetic(level, entry.getKey());
-            return true;
-        });
+            this.invalidated.remove(key);
+            entries.remove();
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -288,7 +293,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         var dispatcher = Minecraft.getInstance().getBlockEntityRenderDispatcher();
         var renderer = dispatcher.getRenderer(kinetic);
         if (renderer == null) return new DistantMesh.Built(null, null);
-        var builder = new DistantMesh.Builder();
+        var builder = new DistantMesh.Builder(true);
         int blockLight = light & 0xFFFF;
         int skyLight = light >>> 16 & 0xFFFF;
         var capture = new DistantVertexCapture(builder, true, blockLight, skyLight);
@@ -313,13 +318,10 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         this.failedCaptures.clear();
     }
 
-    private void restore(ClientLevel level) {
+    private void restore(ClientLevel level, Vec3 camera, double keepSq) {
         var load = this.restoreLoad;
         if (load == null) return;
         long generation = this.snapshotGeneration;
-        var camera = Minecraft.getInstance().gameRenderer.getMainCamera().getPosition();
-        double max = (VoxyConfig.CONFIG.distantKineticMaxChunks == 0
-                ? VoxyConfig.CONFIG.getLodRenderDistanceBlocks() : VoxyConfig.CONFIG.distantKineticMaxChunks * 16.0) + 32.0;
         int uploads = 0;
         for (int i = 0; i < 16 && uploads < 2 && this.captureBudget > 0; i++) {
             if (!this.isCurrentRestore(level, generation, load)) return;
@@ -330,13 +332,13 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
             double dx = stored.x() + 0.5 - camera.x;
             double dy = stored.y() + 0.5 - camera.y;
             double dz = stored.z() + 0.5 - camera.z;
-            if (dx * dx + dy * dy + dz * dz > max * max) continue;
+            if (dx * dx + dy * dy + dz * dz > keepSq) continue;
             uploads++;
             this.captureBudget--;
             this.pendingRestore = stored;
             DistantMesh mesh = null;
             try {
-                mesh = DistantMesh.fromBytes(stored.mesh());
+                mesh = DistantMesh.fromBytes(stored.mesh(), true);
                 if (!this.isCurrentRestore(level, generation, load)) return;
                 if (mesh != null && !this.restoreObserved.contains(stored.key())) {
                     var snapshot = new Snapshot(stored.x(), stored.y(), stored.z(), null, -1, mesh);
@@ -363,19 +365,25 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     }
 
     @Override
+    public boolean needsVanillaDepth() {
+        return this.hasContent();
+    }
+
+    @Override
+    public boolean hasContent() {
+        return !this.snapshots.isEmpty();
+    }
+
+    @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         var mc = Minecraft.getInstance();
-        if (mc.level == null || mc.level != this.snapshotLevel || !mc.level.dimension().equals(this.dimension)
+        if (mc.level == null || mc.level != this.snapshotLevel
                 || !VoxyConfig.CONFIG.distantKinetics || this.snapshots.isEmpty()) return;
         double min = Math.max(16.0, mc.options.getEffectiveRenderDistance() * 16.0);
         double minSq = min * min;
-        double max = VoxyConfig.CONFIG.distantKineticMaxChunks == 0
-                ? VoxyConfig.CONFIG.getLodRenderDistanceBlocks()
-                : VoxyConfig.CONFIG.distantKineticMaxChunks * 16.0;
+        double max = maxDistance();
         double maxSq = max * max;
-        boolean bound = false;
-        Matrix4f transform = new Matrix4f();
-        pipeline.setupAndBindOpaque(viewport);
+        Matrix4f transform = null;
         for (Snapshot snapshot : this.snapshots.values()) {
             double dx = snapshot.x - viewport.cameraX;
             double dy = snapshot.y - viewport.cameraY;
@@ -383,7 +391,10 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
             double distanceSq = (dx + 0.5) * (dx + 0.5) + (dy + 0.5) * (dy + 0.5)
                     + (dz + 0.5) * (dz + 0.5);
             if (distanceSq < minSq || distanceSq > maxSq) continue;
-            if (!bound) {
+            if (!snapshot.mesh.visible(viewport.frustum, dx, dy, dz)) continue;
+            if (transform == null) {
+                transform = new Matrix4f();
+                pipeline.setupAndBindOpaque(viewport);
                 DistantBlockShader.get(pipeline).bind();
                 DistantBlockShader.bindTextures();
                 glEnable(GL_DEPTH_TEST);
@@ -394,16 +405,15 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
                 glEnable(GL_STENCIL_TEST);
                 glStencilFunc(GL_ALWAYS, 3, 0xFF);
                 glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-                bound = true;
             }
             transform.set(viewport.MVP).translate((float) dx, (float) dy, (float) dz);
             DistantBlockShader.uploadTransform(transform);
             snapshot.mesh.draw();
         }
-        if (bound) {
+        if (transform != null) {
             glBindVertexArray(0);
             glUseProgram(0);
-            glStencilFunc(GL_EQUAL, 1, 0xFF);
+            glStencilFunc(GL_EQUAL, 1, 0x1);
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         }
     }
@@ -415,7 +425,6 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         this.pendingRestore = null;
         this.restoreObserved.clear();
         this.snapshotLevel = null;
-        this.dimension = null;
         this.restoreFlywheelVisibility();
         for (Snapshot snapshot : this.snapshots.values()) snapshot.mesh.free();
         this.snapshots.clear();
@@ -428,7 +437,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private void syncFlywheelVisibility(Minecraft mc) {
+    private void syncFlywheelVisibility(Minecraft mc, Vec3 camera, double minSq, double maxSq) {
         var manager = dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl.get(mc.level);
         if (manager == null) {
             this.restoreFlywheelVisibility();
@@ -436,23 +445,20 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         }
         var visualManager = (dev.engine_room.flywheel.impl.visualization.VisualManagerImpl) manager.blockEntities();
         var storage = (dev.engine_room.flywheel.impl.visualization.storage.BlockEntityStorage) visualManager.getStorage();
-        var camera = mc.gameRenderer.getMainCamera().getPosition();
-        var hidden = this.hiddenVisuals.entrySet().iterator();
-        while (hidden.hasNext()) {
-            var entry = hidden.next();
-            if (!this.snapshots.containsKey(entry.getKey()) || storage.visualAtPos(entry.getKey()) != entry.getValue()
-                    || !shouldCullLive(BlockPos.of(entry.getKey()), camera)) {
-                setVisible(entry.getValue(), true);
-                hidden.remove();
+        var entries = this.snapshots.long2ObjectEntrySet().fastIterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            long key = entry.getLongKey();
+            double distance = distanceSq(entry.getValue(), camera);
+            var visual = distance >= minSq && distance <= maxSq ? storage.visualAtPos(key) : null;
+            var previous = this.hiddenVisuals.get(key);
+            if (previous != visual) {
+                if (previous != null) setVisible(previous, true);
+                if (visual == null) this.hiddenVisuals.remove(key);
+                else this.hiddenVisuals.put(key, visual);
             }
-        }
-        for (var entry : this.snapshots.entrySet()) {
-            var visual = storage.visualAtPos(entry.getKey());
-            if (visual == null) continue;
-            if (shouldCullLive(BlockPos.of(entry.getKey()), camera)) {
-                setVisible(visual, false);
-                this.hiddenVisuals.put(entry.getKey(), visual);
-            }
+            // 同一 visual 也可能重建实例。
+            if (visual != null) setVisible(visual, false);
         }
     }
 
@@ -462,12 +468,16 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         this.hiddenVisuals.clear();
     }
 
+    private static final java.util.function.Consumer<dev.engine_room.flywheel.api.instance.Instance> HIDE = instance -> {
+        if (instance != null) instance.setVisible(false);
+    };
+    private static final java.util.function.Consumer<dev.engine_room.flywheel.api.instance.Instance> SHOW = instance -> {
+        if (instance == null) return;
+        instance.setVisible(true);
+        instance.setChanged();
+    };
+
     private static void setVisible(dev.engine_room.flywheel.api.visual.BlockEntityVisual<?> visual, boolean visible) {
-        visual.collectCrumblingInstances(instance -> {
-            if (instance != null) {
-                instance.setVisible(visible);
-                if (visible) instance.setChanged();
-            }
-        });
+        visual.collectCrumblingInstances(visible ? SHOW : HIDE);
     }
 }

@@ -8,6 +8,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.state.BlockState;
 import org.lwjgl.system.MemoryUtil;
+import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
@@ -21,6 +22,7 @@ import static org.lwjgl.opengl.GL45C.*;
 
 public final class DistantMesh {
     public static final int STRIDE = 28;
+    private static final Direction[] DIRECTIONS = Direction.values();
     private static int indexBuffer;
     private static int indexCapacity;
 
@@ -28,7 +30,14 @@ public final class DistantMesh {
     private final int vbo;
     private final int quads;
 
+    private final Bounds bounds;
+
     public DistantMesh(ByteBuffer data, int quads) {
+        this(data, quads, false);
+    }
+
+    private DistantMesh(ByteBuffer data, int quads, boolean fixed) {
+        this.bounds = fixed ? new Bounds(data) : null;
         this.quads = quads;
         ensureIndices(quads);
         int vbo = 0;
@@ -74,12 +83,43 @@ public final class DistantMesh {
         this.vao = vao;
     }
 
+    // 只在静态网格上传时计算一次，磁盘快照走同一路径。
+    private static final class Bounds {
+        float minX = Float.POSITIVE_INFINITY, minY = minX, minZ = minX;
+        float maxX = Float.NEGATIVE_INFINITY, maxY = maxX, maxZ = maxX;
+
+        Bounds(ByteBuffer data) {
+            for (int i = data.position(); i < data.limit(); i += STRIDE) {
+                float x = data.getFloat(i), y = data.getFloat(i + 4), z = data.getFloat(i + 8);
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                minZ = Math.min(minZ, z);
+                maxX = Math.max(maxX, x);
+                maxY = Math.max(maxY, y);
+                maxZ = Math.max(maxZ, z);
+            }
+        }
+    }
+
+    public boolean visible(FrustumIntersection frustum, double dx, double dy, double dz) {
+        if (bounds == null) return true;
+        float x = (float) dx, y = (float) dy, z = (float) dz;
+        // 为光影抖动和边界舍入留余量。
+        float pad = 0.25f + 0.01f * Math.max(Math.abs(x), Math.max(Math.abs(y), Math.abs(z)));
+        return frustum.testAab(x + bounds.minX - pad, y + bounds.minY - pad, z + bounds.minZ - pad,
+                x + bounds.maxX + pad, y + bounds.maxY + pad, z + bounds.maxZ + pad);
+    }
+
     public static DistantMesh fromBytes(byte[] bytes) {
+        return fromBytes(bytes, false);
+    }
+
+    public static DistantMesh fromBytes(byte[] bytes, boolean fixed) {
         if (bytes == null || bytes.length == 0 || bytes.length % (STRIDE * 4) != 0) return null;
         ByteBuffer data = MemoryUtil.memAlloc(bytes.length);
         try {
             data.put(bytes).flip();
-            return new DistantMesh(data, bytes.length / (STRIDE * 4));
+            return new DistantMesh(data, bytes.length / (STRIDE * 4), fixed);
         } finally {
             MemoryUtil.memFree(data);
         }
@@ -126,6 +166,16 @@ public final class DistantMesh {
     public static final class Builder {
         private ByteBuffer data = MemoryUtil.memAlloc(4096);
         private int vertices;
+        private final boolean fixed;
+
+        public Builder() {
+            this(false);
+        }
+
+        public Builder(boolean fixed) {
+            this.fixed = fixed;
+        }
+
         private final RandomSource random = RandomSource.create(42);
 
         public void vertex(float x, float y, float z, float u, float v, int rgb, int face) {
@@ -143,7 +193,7 @@ public final class DistantMesh {
         }
 
         public void blockModel(BlockState state, BakedModel model, BlockPos tintPos, float ox, float oy, float oz) {
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : DIRECTIONS) {
                 this.random.setSeed(42);
                 for (BakedQuad quad : model.getQuads(state, direction, this.random)) {
                     this.quad(state, tintPos, quad, ox, oy, oz);
@@ -160,7 +210,7 @@ public final class DistantMesh {
             this.random.setSeed(42);
             var layers = model.getRenderTypes(state, this.random, net.minecraftforge.client.model.data.ModelData.EMPTY);
             for (var layer : layers) {
-                for (Direction direction : Direction.values()) {
+                for (Direction direction : DIRECTIONS) {
                     this.random.setSeed(42);
                     for (BakedQuad quad : model.getQuads(state, direction, this.random,
                             net.minecraftforge.client.model.data.ModelData.EMPTY, layer)) {
@@ -176,7 +226,7 @@ public final class DistantMesh {
         }
 
         public void transformedModel(BakedModel model, Matrix4f transform, int blockLight, int skyLight) {
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : DIRECTIONS) {
                 this.random.setSeed(42);
                 for (BakedQuad quad : model.getQuads(null, direction, this.random)) {
                     this.quadLit(null, BlockPos.ZERO, quad, transform, 0, 0, 0, blockLight, skyLight);
@@ -290,7 +340,7 @@ public final class DistantMesh {
                     bytes = new byte[this.data.remaining()];
                     this.data.duplicate().get(bytes);
                 }
-                return new Built(new DistantMesh(this.data, quads), bytes);
+                return new Built(new DistantMesh(this.data, quads, this.fixed), bytes);
             } finally {
                 MemoryUtil.memFree(this.data);
                 this.data = null;

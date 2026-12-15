@@ -13,7 +13,6 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BeaconBlockEntity;
 import org.joml.Matrix4f;
 
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.lwjgl.opengl.GL11C.*;
@@ -26,7 +25,6 @@ public final class DistantBeaconRenderer implements LodPipelineHooks.Renderer {
     private final Long2ObjectOpenHashMap<Beam> beams = new Long2ObjectOpenHashMap<>();
     private Level level;
 
-    private record Segment(int bottom, int top, int rgb) {}
     private record Beam(int x, int y, int z, int signature, DistantMesh mesh) {}
     private DistantBeaconRenderer() {}
 
@@ -50,54 +48,54 @@ public final class DistantBeaconRenderer implements LodPipelineHooks.Renderer {
         if (sections.isEmpty()) {
             Beam old = this.beams.remove(key);
             if (old != null) old.mesh.free();
+            if (this.beams.isEmpty()) this.level = null;
             return;
         }
         int y = beacon.getBlockPos().getY();
-        int cursor = y + 1;
         int signature = 1;
-        List<Segment> segments = new ArrayList<>(sections.size());
         for (var section : sections) {
-            float[] color = section.getColor();
-            int rgb = ((int) (color[0] * 255.0f) << 16)
-                    | ((int) (color[1] * 255.0f) << 8) | (int) (color[2] * 255.0f);
-            int top = cursor + section.getHeight();
-            segments.add(new Segment(cursor, top, rgb));
-            signature = 31 * signature + rgb;
+            signature = 31 * signature + rgb(section.getColor());
             signature = 31 * signature + section.getHeight();
-            cursor = top;
         }
         Beam old = this.beams.get(key);
         if (old != null && old.signature == signature) return;
-        DistantMesh mesh = bake(segments, y);
+        DistantMesh mesh = bake(sections, y);
         if (old != null) old.mesh.free();
         var pos = beacon.getBlockPos();
         this.beams.put(key, new Beam(pos.getX(), y, pos.getZ(), signature, mesh));
     }
 
     @Override
+    public boolean hasContent() {
+        return !this.beams.isEmpty();
+    }
+
+    @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         var mc = Minecraft.getInstance();
+        if (this.beams.isEmpty()) return;
         if (mc.level != this.level) {
             this.clear();
-            this.level = mc.level;
+            this.level = null;
+            return;
         }
-        if (mc.level == null || !VoxyConfig.CONFIG.distantBeacons) return;
+        if (!VoxyConfig.CONFIG.distantBeacons) return;
         double vanilla = Math.min(256.0, mc.options.getEffectiveRenderDistance() * 16.0);
         double min = Math.max(16.0, vanilla - 8.0), minSq = min * min;
         double max = VoxyConfig.CONFIG.distantBeaconMaxChunks == 0
                 ? VoxyConfig.CONFIG.getLodRenderDistanceBlocks()
                 : VoxyConfig.CONFIG.distantBeaconMaxChunks * 16.0;
         double maxSq = max * max;
-        boolean bound = false;
-        Matrix4f transform = new Matrix4f();
-        pipeline.setupAndBindOpaque(viewport);
+        Matrix4f transform = null;
         for (Beam beam : this.beams.values()) {
             double dx = beam.x + 0.5 - viewport.cameraX;
             double dy = beam.y - viewport.cameraY;
             double dz = beam.z + 0.5 - viewport.cameraZ;
             double distanceSq = dx * dx + dz * dz;
             if (distanceSq < minSq || distanceSq > maxSq || beam.mesh == null) continue;
-            if (!bound) {
+            if (transform == null) {
+                transform = new Matrix4f();
+                pipeline.setupAndBindOpaque(viewport);
                 DistantBeamShader.get().bind();
                 DistantBeamShader.bindTextures(BeaconRenderer.BEAM_LOCATION);
                 glEnable(GL_DEPTH_TEST);
@@ -106,26 +104,33 @@ public final class DistantBeaconRenderer implements LodPipelineHooks.Renderer {
                 glDisable(GL_CULL_FACE);
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-                bound = true;
             }
             transform.set(viewport.MVP).translate((float) dx, (float) dy, (float) dz);
             DistantBeamShader.uploadTransform(transform);
             beam.mesh.draw();
         }
-        if (bound) {
+        if (transform != null) {
             glBindVertexArray(0);
             glUseProgram(0);
         }
     }
 
-    private static DistantMesh bake(List<Segment> segments, int baseY) {
+    private static int rgb(float[] color) {
+        return ((int) (color[0] * 255.0f) << 16) | ((int) (color[1] * 255.0f) << 8) | (int) (color[2] * 255.0f);
+    }
+
+    private static DistantMesh bake(List<BeaconBlockEntity.BeaconBeamSection> sections, int baseY) {
         var b = new DistantMesh.Builder();
-        for (Segment s : segments) {
-            float y0 = s.bottom - baseY, y1 = s.top - baseY;
-            side(b, -RADIUS, y0, -RADIUS, RADIUS, y1, -RADIUS, s.bottom, s.top, s.rgb, 2);
-            side(b, RADIUS, y0, RADIUS, -RADIUS, y1, RADIUS, s.bottom, s.top, s.rgb, 3);
-            side(b, RADIUS, y0, -RADIUS, RADIUS, y1, RADIUS, s.bottom, s.top, s.rgb, 4);
-            side(b, -RADIUS, y0, RADIUS, -RADIUS, y1, -RADIUS, s.bottom, s.top, s.rgb, 5);
+        int bottom = baseY + 1;
+        for (var section : sections) {
+            int top = bottom + section.getHeight();
+            int color = rgb(section.getColor());
+            float y0 = bottom - baseY, y1 = top - baseY;
+            side(b, -RADIUS, y0, -RADIUS, RADIUS, y1, -RADIUS, bottom, top, color, 2);
+            side(b, RADIUS, y0, RADIUS, -RADIUS, y1, RADIUS, bottom, top, color, 3);
+            side(b, RADIUS, y0, -RADIUS, RADIUS, y1, RADIUS, bottom, top, color, 4);
+            side(b, -RADIUS, y0, RADIUS, -RADIUS, y1, -RADIUS, bottom, top, color, 5);
+            bottom = top;
         }
         return b.build();
     }

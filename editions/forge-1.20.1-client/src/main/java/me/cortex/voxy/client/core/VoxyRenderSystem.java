@@ -138,7 +138,6 @@ public class VoxyRenderSystem {
 
             //wait for opengl to be finished, this should hopefully ensure all memory allocations are free
             glFinish();
-            glFinish();
 
             this.properties = RenderProperties.getRenderProperties();
             var backendFactory = getRenderBackendFactory();

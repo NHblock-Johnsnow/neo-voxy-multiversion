@@ -146,9 +146,11 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             glDepthFunc(GL_ALWAYS);
             glStencilFunc(GL_EQUAL, 0, 0xFF);//set the depth to 1 where the mask is 0
             this.shaderDepthHackFixTransformBlit.blit();
-            glStencilFunc(GL_EQUAL, 1, 0xFF);//revert the mask test
+            glStencilFunc(GL_EQUAL, 1, 0x1);
             glDepthFunc(this.properties.closerEqualDepthCompare());
             glColorMask(true, true, true, true);
+        } else {
+            this.restoreSentinelDepth();
         }
 
         glTextureBarrier();

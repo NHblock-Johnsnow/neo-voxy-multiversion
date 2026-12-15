@@ -8,6 +8,7 @@ import com.simibubi.create.content.trains.graph.TrackNode;
 import com.simibubi.create.content.trains.graph.TrackNodeLocation;
 import com.simibubi.create.content.trains.track.TrackBlock;
 import com.simibubi.create.content.trains.track.TrackShape;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
 import me.cortex.voxy.client.compat.distant.DistantBlockShader;
 import me.cortex.voxy.client.compat.distant.DistantMesh;
@@ -18,8 +19,6 @@ import me.cortex.voxy.common.Logger;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.core.BlockPos;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
@@ -30,7 +29,6 @@ import org.joml.Matrix4f;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -43,7 +41,6 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
     private static final long RECHECK_MS = 5000;
     private List<MeshUnit> units = new ArrayList<>();
     private long lastCheck;
-    private long checksum;
     private net.minecraft.client.multiplayer.ClientLevel bakedLevel;
     private net.minecraft.client.multiplayer.ClientLevel checkedLevel;
     private boolean rebuildPending;
@@ -52,16 +49,31 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
     private static final int MESH_ATTEMPTS_PER_TICK = 2;
     private BakeTask pendingBake;
 
-    private static final class BakeTask {
+    private static final class GraphState {
+        final long checksum;
+        boolean relevant;
+        long checked;
+
+        GraphState(long checksum) { this.checksum = checksum; }
+    }
+
+    private final Map<java.util.UUID, GraphState> graphStates = new HashMap<>();
+    private long checkSerial;
+    private long lastVersion;
+    private long versionQuietSinceMs;
+    private boolean backstopArmed;
+    private static final long VERSION_QUIET_MS = 15000;
+
+    private final class BakeTask {
         final net.minecraft.client.multiplayer.ClientLevel level;
         final long generation;
         final Object railways = CreateClient.RAILWAYS;
         final long version = CreateClient.RAILWAYS.version;
         final List<TrackGraph> graphs = new ArrayList<>(CreateClient.RAILWAYS.trackNetworks.values());
-        final long[] checksums = new long[this.graphs.size()];
+        final GraphState[] states = new GraphState[this.graphs.size()];
         final List<MeshUnit> replacement = new ArrayList<>();
         final java.util.Set<BlockPos> blocks = new java.util.HashSet<>();
-        long checksum = 1;
+        Preparation preparation = new Preparation();
         java.util.Iterator<Map.Entry<Long, List<TrackBlockAt>>> sections;
         java.util.Iterator<Turn> turns;
 
@@ -69,8 +81,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
             this.level = level;
             this.generation = generation;
             for (int i = 0; i < this.graphs.size(); i++) {
-                this.checksums[i] = this.graphs.get(i).getChecksum();
-                this.checksum = this.checksum * 31 + this.checksums[i];
+                this.states[i] = graphStates.get(this.graphs.get(i).id);
             }
         }
     }
@@ -88,7 +99,8 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         if (event.phase != TickEvent.Phase.END) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantTracks) {
-            this.clear();
+            // 地形仍需绑定空表，只在退出轨道渲染时清理。
+            if (this.checkedLevel != null || this.rebuilding) this.clear();
             return;
         }
         if (this.rebuilding) return;
@@ -102,15 +114,59 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         this.lastCheck = now;
         this.checkedLevel = mc.level;
         if (changedLevel) me.cortex.voxy.client.compat.distant.TrackLodReplacement.clear();
-        long next = 1;
+        var dimension = mc.level.dimension();
+        boolean relevantChanged = changedLevel || this.rebuildPending;
         try {
+            checkSerial++;
             for (TrackGraph graph : CreateClient.RAILWAYS.trackNetworks.values()) {
-                next = next * 31 + graph.getChecksum();
+                long checksum = graph.getChecksum();
+                GraphState state = graphStates.get(graph.id);
+                if (state == null || state.checksum != checksum || changedLevel) {
+                    // 已确定重建时，维度归属交给分帧解析，避免重复扫描全部节点。
+                    relevantChanged |= state != null && state.relevant;
+                    state = new GraphState(checksum);
+                    if (!relevantChanged) {
+                        for (TrackNodeLocation location : graph.getNodes()) {
+                            if (dimension.equals(location.getDimension())) {
+                                relevantChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                    graphStates.put(graph.id, state);
+                }
+                state.checked = checkSerial;
             }
-        } catch (Throwable ignored) {
+            if (graphStates.size() != CreateClient.RAILWAYS.trackNetworks.size()) {
+                var removed = graphStates.values().iterator();
+                while (removed.hasNext()) {
+                    GraphState state = removed.next();
+                    if (state.checked == checkSerial) continue;
+                    relevantChanged |= state.relevant;
+                    removed.remove();
+                }
+            }
+        } catch (RuntimeException e) {
+            this.rebuildPending = true;
+            return; // graph 同步中，保留本轮已发现的变化并按间隔重试。
+        }
+
+        long version = CreateClient.RAILWAYS.version;
+        if (version != this.lastVersion) {
+            this.lastVersion = version;
+            this.versionQuietSinceMs = now;
+            if (!relevantChanged) {
+                this.backstopArmed = true;
+            }
+        } else if (this.backstopArmed && now - this.versionQuietSinceMs >= VERSION_QUIET_MS) {
+            this.backstopArmed = false;
+            relevantChanged = true;
+        }
+
+        if (!relevantChanged) {
             return;
         }
-        if (!changedLevel && !this.rebuildPending && next == this.checksum) return;
+        this.backstopArmed = false;
         this.rebuildPending = true;
         this.bakePending(mc);
     }
@@ -118,6 +174,11 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
     @SubscribeEvent
     public void logout(ClientPlayerNetworkEvent.LoggingOut event) {
         this.clear();
+    }
+
+    @Override
+    public boolean hasContent() {
+        return !this.units.isEmpty();
     }
 
     @Override
@@ -131,16 +192,17 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                 ? VoxyConfig.CONFIG.getLodRenderDistanceBlocks()
                 : VoxyConfig.CONFIG.distantTrackMaxChunks * 16.0;
         double maxSq = max * max;
-        boolean bound = false;
-        Matrix4f transform = new Matrix4f();
-        pipeline.setupAndBindOpaque(viewport);
+        Matrix4f transform = null;
         for (MeshUnit unit : this.units) {
             double dx = unit.x - viewport.cameraX;
             double dy = unit.y - viewport.cameraY;
             double dz = unit.z - viewport.cameraZ;
             double distance = dx * dx + dy * dy + dz * dz;
             if (distance < minSq || distance > maxSq) continue;
-            if (!bound) {
+            if (!unit.mesh.visible(viewport.frustum, dx, dy, dz)) continue;
+            if (transform == null) {
+                transform = new Matrix4f();
+                pipeline.setupAndBindOpaque(viewport);
                 DistantBlockShader.get(pipeline).bind();
                 DistantBlockShader.bindTextures();
                 glEnable(GL_DEPTH_TEST);
@@ -151,59 +213,131 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
                 glEnable(GL_STENCIL_TEST);
                 glStencilFunc(GL_EQUAL, 1, 0x1);
                 glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-                bound = true;
             }
             transform.set(viewport.MVP).translate((float) dx, (float) dy, (float) dz);
             DistantBlockShader.uploadTransform(transform);
             unit.mesh.draw();
         }
-        if (bound) {
+        if (transform != null) {
             glBindVertexArray(0);
             glUseProgram(0);
-            glStencilFunc(GL_EQUAL, 1, 0xFF);
+            glStencilFunc(GL_EQUAL, 1, 0x1);
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         }
     }
 
-        private BakeTask prepareBake(Minecraft mc, ResourceKey<Level> dimension) {
-        var task = new BakeTask(mc.level, this.resourceGeneration);
-        Map<BlockPos, BlockState> blocks = new LinkedHashMap<>();
-        List<Turn> turns = new ArrayList<>();
-        List<Straight> straights = new ArrayList<>();
-        for (TrackGraph graph : task.graphs) {
-            for (TrackNodeLocation location : new ArrayList<>(graph.getNodes())) {
+    private static final class Preparation {
+        final Map<BlockPos, BlockState> blocks = new LinkedHashMap<>();
+        final List<Turn> turns = new ArrayList<>();
+        final java.util.ArrayDeque<Straight> straights = new java.util.ArrayDeque<>();
+        final java.util.Set<BlockPos> exclusion = new java.util.HashSet<>();
+        final Long2ObjectOpenHashMap<List<TrackBlockAt>> sections = new Long2ObjectOpenHashMap<>();
+        int graphIndex, sample;
+        BlockState state;
+        BlockPos previous;
+        boolean placed, fallback;
+        final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        java.util.Iterator<TrackNodeLocation> nodes;
+        java.util.Iterator<Map.Entry<BlockPos, BlockState>> entries;
+
+        boolean advance(Minecraft mc, BakeTask task) {
+            var dimension = task.level.dimension();
+            int budget = 1024;
+            while (graphIndex < task.graphs.size()) {
+                if (--budget < 0) return false;
+                TrackGraph graph = task.graphs.get(graphIndex);
+                if (nodes == null) {
+                    nodes = graph.getNodes().iterator();
+                    task.states[graphIndex].relevant = false;
+                }
+                if (!nodes.hasNext()) {
+                    nodes = null;
+                    graphIndex++;
+                    continue;
+                }
+                var location = nodes.next();
                 if (!dimension.equals(location.getDimension())) continue;
+                task.states[graphIndex].relevant = true;
                 TrackNode node = graph.locateNode(location);
                 if (node == null) continue;
                 for (var connection : graph.getConnectionsFrom(node).entrySet()) {
                     TrackNode other = connection.getKey();
-                    if (!dimension.equals(other.getLocation().getDimension())) continue;
+                    if (!dimension.equals(other.getLocation().getDimension())) {
+                        continue;
+                    }
                     TrackEdge edge = connection.getValue();
                     if (edge.isTurn()) {
-                        var curve = edge.getTurn();
-                        if (curve != null && curve.isPrimary()) turns.add(new Turn(graph, edge, curve));
+                        // 双向连接只烘焙主端。
+                        var bc = edge.getTurn();
+                        if (bc != null && bc.isPrimary()) {
+                            var turn = new Turn(graph, edge, bc);
+                            turns.add(turn);
+                            putAnchor(mc, bc.bePositions.getFirst(), blocks);
+                            putAnchor(mc, bc.bePositions.getSecond(), blocks);
+                            collectCurveBlocks(turn, exclusion);
+                        }
                     } else if (node.getNetId() < other.getNetId()) {
                         straights.add(new Straight(node, other, edge));
                     }
                 }
             }
+            while (!straights.isEmpty()) {
+                if (budget <= 0) return false;
+                var line = straights.getFirst();
+                budget = sampleLine(line, budget);
+            }
+            if (entries == null) entries = blocks.entrySet().iterator();
+            while (entries.hasNext()) {
+                if (--budget < 0) return false;
+                var entry = entries.next();
+                BlockPos pos = entry.getKey();
+                long key = BlockPos.asLong(pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4);
+                sections.computeIfAbsent(key, k -> new ArrayList<>()).add(new TrackBlockAt(pos, entry.getValue()));
+                entries.remove();
+            }
+            task.sections = sections.entrySet().iterator();
+            task.turns = turns.iterator();
+            return true;
         }
-        for (Turn turn : turns) {
-            putAnchor(mc, turn.curve.bePositions.getFirst(), blocks);
-            putAnchor(mc, turn.curve.bePositions.getSecond(), blocks);
+
+        // 直线各轴单调，只需跳过连续重复方块。超长边按采样点拆分。
+        private int sampleLine(Straight line, int budget) {
+            Vec3 from = line.node().getLocation().getLocation();
+            Vec3 diff = line.other().getLocation().getLocation().subtract(from);
+            double length = diff.length();
+            int steps = Math.max(1, (int) Math.ceil(length / 0.4));
+            if (sample == 0 && !fallback) {
+                try {
+                    state = length < 0.05 ? null : line.edge().getTrackMaterial().getBlock()
+                            .defaultBlockState().setValue(TrackBlock.SHAPE, shape(diff));
+                } catch (RuntimeException ignored) {
+                    state = null;
+                }
+            }
+            if (state == null) {
+                straights.removeFirst();
+                return budget - 1;
+            }
+            int end = Math.min(steps + 1, sample + budget * 3);
+            budget -= (end - sample + 2) / 3;
+            while (sample < end) {
+                double t = (double) sample++ / steps;
+                cursor.set(from.x + diff.x * t, from.y + diff.y * t, from.z + diff.z * t);
+                if (cursor.equals(previous) || (!fallback && exclusion.contains(cursor))) continue;
+                previous = cursor.immutable();
+                blocks.putIfAbsent(previous, state);
+                placed = true;
+            }
+            if (sample <= steps) return budget;
+
+            // 两端都被弯道覆盖的短连接仍须保留。
+            fallback = !placed;
+            if (placed) straights.removeFirst();
+            sample = 0;
+            previous = null;
+            placed = false;
+            return budget;
         }
-        var excluded = new java.util.HashSet<BlockPos>();
-        for (Turn turn : turns) collectCurveBlocks(turn, excluded);
-        for (Straight straight : straights) collectStraight(straight, blocks, excluded);
-        Map<Long, List<TrackBlockAt>> sections = new HashMap<>();
-        for (var entry : blocks.entrySet()) {
-            BlockPos pos = entry.getKey();
-            long key = BlockPos.asLong(pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4);
-            sections.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new TrackBlockAt(pos, entry.getValue()));
-        }
-        task.sections = sections.entrySet().iterator();
-        task.turns = turns.iterator();
-        return task;
     }
 
     private void bakePending(Minecraft mc) {
@@ -213,10 +347,17 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         BakeTask task = this.pendingBake;
         try {
             if (task == null) {
-                task = this.prepareBake(mc, mc.level.dimension());
-                if (this.isCurrentBake(mc, task.level, task.generation) && this.currentRailways(task)) {
-                    this.pendingBake = task;
-                }
+                task = new BakeTask(level, generation);
+                this.pendingBake = task;
+            }
+            if (!isCurrentBake(mc, task.level, task.generation) || !currentRailways(task)) {
+                cancelBake();
+                this.lastCheck = 0;
+                return;
+            }
+            if (task.preparation != null) {
+                if (!task.preparation.advance(mc, task)) return;
+                task.preparation = null;
             }
             int budget = MESH_ATTEMPTS_PER_TICK;
             while (this.pendingBake == task && this.isCurrentBake(mc, task.level, task.generation)
@@ -266,7 +407,6 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
             this.pendingBake = null;
             this.bakedLevel = task.level;
             this.rebuildPending = false;
-            this.checksum = task.checksum;
             closeUnits(previous);
         } catch (Throwable failure) {
             this.cancelBake();
@@ -294,7 +434,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         if (networks.size() != task.graphs.size()) return false;
         for (int i = 0; i < task.graphs.size(); i++) {
             TrackGraph graph = task.graphs.get(i);
-            if (networks.get(graph.id) != graph || graph.getChecksum() != task.checksums[i]) return false;
+            if (networks.get(graph.id) != graph || graph.getChecksum() != task.states[i].checksum) return false;
         }
         return this.currentRailways(task);
     }
@@ -325,33 +465,6 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         }
     }
 
-    private static void collectStraight(Straight straight, Map<BlockPos, BlockState> blocks,
-                                        java.util.Set<BlockPos> excluded) {
-        Vec3 from = straight.node.getLocation().getLocation();
-        Vec3 to = straight.other.getLocation().getLocation();
-        Vec3 diff = to.subtract(from);
-        double length = diff.length();
-        if (length < 0.05) return;
-        BlockState state;
-        try {
-            state = straight.edge.getTrackMaterial().getBlock().defaultBlockState()
-                    .setValue(TrackBlock.SHAPE, shape(diff));
-        } catch (Throwable ignored) {
-            return;
-        }
-        var visited = new LinkedHashSet<BlockPos>();
-        int steps = Math.max(1, (int) Math.ceil(length / 0.4));
-        for (int i = 0; i <= steps; i++) visited.add(BlockPos.containing(from.add(diff.scale((double) i / steps))));
-        boolean placed = false;
-        for (BlockPos pos : visited) {
-            if (!excluded.contains(pos)) {
-                blocks.putIfAbsent(pos, state);
-                placed = true;
-            }
-        }
-        if (!placed) for (BlockPos pos : visited) blocks.putIfAbsent(pos, state);
-    }
-
     private static TrackShape shape(Vec3 diff) {
         if (Math.abs(diff.y) > 0.25) {
             Vec3 ascent = diff.y > 0 ? diff : diff.scale(-1);
@@ -366,7 +479,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
 
     private void bakeSection(Minecraft mc, long key, List<TrackBlockAt> blocks, List<MeshUnit> replacement, java.util.Set<BlockPos> replacementBlocks) {
         int sx = BlockPos.getX(key) << 4, sy = BlockPos.getY(key) << 4, sz = BlockPos.getZ(key) << 4;
-        var builder = new DistantMesh.Builder();
+        var builder = new DistantMesh.Builder(true);
         try {
             for (TrackBlockAt entry : blocks) {
                 int light = LevelRenderer.getLightColor(mc.level, entry.pos.above());
@@ -389,7 +502,7 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         BlockPos far = curve.bePositions.getSecond();
         int lightA = LevelRenderer.getLightColor(mc.level, anchor.above());
         int lightB = LevelRenderer.getLightColor(mc.level, far.above());
-        var builder = new DistantMesh.Builder();
+        var builder = new DistantMesh.Builder(true);
         try {
             var segments = curve.getBakedSegments();
             var holder = curve.getMaterial().getModelHolder();
@@ -450,7 +563,9 @@ public final class DistantTrackRenderer implements LodPipelineHooks.Renderer {
         this.bakedLevel = null;
         this.checkedLevel = null;
         this.rebuildPending = false;
-        this.checksum = 0;
+        this.graphStates.clear();
+        this.lastVersion = 0;
+        this.backstopArmed = false;
         this.lastCheck = 0;
     }
 }

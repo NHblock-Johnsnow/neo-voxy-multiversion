@@ -89,6 +89,7 @@ public class AsyncNodeManager {
     private final IntOpenHashSet cleanerIdResetClear = new IntOpenHashSet();//Tells the cleaner if it needs to clear the id to 0, or reset the id to the current frame
 
     private boolean needsWaitForSync = false;
+    private volatile boolean waitingForRender;
 
     public AsyncNodeManager(int maxNodeCount, IGeometryData geometryData, RenderGenerationService renderService) {
         //Note the current implmentation of ISectionWatcher is threadsafe
@@ -257,8 +258,11 @@ public class AsyncNodeManager {
             if (job == null)
                 break;
             workDone++;
-            this.manager.processChildChange(job.key, job.getNonEmptyChildren());
-            job.release();
+            try {
+                this.manager.processChildChange(job.key, job.getNonEmptyChildren());
+            } finally {
+                job.release();
+            }
         } while (true);
 
 
@@ -297,18 +301,21 @@ public class AsyncNodeManager {
             if (job == null)
                 break;
             workDone++;
-            long ptr = job.address;
-            int count = MemoryUtil.memGetInt(ptr);
-            ptr += 8;//Its 8 to keep alignment
-            if (job.size < count * 8L + 8) {
-                throw new IllegalStateException();
+            try {
+                long ptr = job.address;
+                int count = MemoryUtil.memGetInt(ptr);
+                ptr += 8;//Its 8 to keep alignment
+                if (count < 0 || job.size < count * 8L + 8) {
+                    throw new IllegalStateException();
+                }
+                for (int i = 0; i < count; i++) {
+                    long pos = ((long) MemoryUtil.memGetInt(ptr)) << 32; ptr += 4;
+                    pos |= Integer.toUnsignedLong(MemoryUtil.memGetInt(ptr)); ptr += 4;
+                    this.manager.processRequest(pos);
+                }
+            } finally {
+                job.free();
             }
-            for (int i = 0; i < count; i++) {
-                long pos = ((long) MemoryUtil.memGetInt(ptr)) << 32; ptr += 4;
-                pos |= Integer.toUnsignedLong(MemoryUtil.memGetInt(ptr)); ptr += 4;
-                this.manager.processRequest(pos);
-            }
-            job.free();
         }
 
 
@@ -319,42 +326,31 @@ public class AsyncNodeManager {
                 break;
             workDone++;
             removedGeometry = true;
-            long ptr = job.address;
-            int zeroCount = 0;
-            for (int i = 0; i < NodeCleaner.OUTPUT_COUNT; i++) {
-                long pos = ((long) MemoryUtil.memGetInt(ptr)) << 32; ptr += 4;
-                pos |= Integer.toUnsignedLong(MemoryUtil.memGetInt(ptr)); ptr += 4;
+            try {
+                long ptr = job.address;
+                int zeroCount = 0;
+                for (int i = 0; i < NodeCleaner.OUTPUT_COUNT; i++) {
+                    long pos = ((long) MemoryUtil.memGetInt(ptr)) << 32; ptr += 4;
+                    pos |= Integer.toUnsignedLong(MemoryUtil.memGetInt(ptr)); ptr += 4;
 
-                if (pos == -1) {
-                    //TODO: investigate how or what this happens
-                    continue;
+                    if (pos == -1) {
+                        continue;
+                    }
+
+                    if (pos == 0 && zeroCount++ > 0) {
+                        continue;
+                    }
+
+                    this.manager.removeNodeGeometry(pos);
                 }
-
-                if (pos == 0 && zeroCount++>0) {
-                    Logger.error("Remove node pos is 0 " + zeroCount + " times, this is really bad, please report" );
-                    continue;
-                }
-
-                this.manager.removeNodeGeometry(pos);
+                if (zeroCount > 1) Logger.warn("Duplicate zero node positions in removal batch: " + zeroCount);
+            } finally {
+                job.free();
             }
-            job.free();
         } while (true);
 
         if (removedGeometry) {
             this.geometryAllocationStalled = false;
-        }
-
-        if (this.workCounter.addAndGet(-workDone) < 0) {
-            try {
-                Thread.sleep(1000);
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
-            }
-            //Due to synchronization "issues", wait a millis (give up this time slice)
-            if (this.workCounter.get() < 0) {
-                Logger.error("Work counter less than zero, hope it fixes itself...");
-                //return;
-            }
         }
 
         if (workDone == 0) {
@@ -362,58 +358,14 @@ public class AsyncNodeManager {
             LockSupport.park();
             return;
         }
-        //=====================
-        //process output events and atomically sync to results
+        this.workCounter.addAndGet(-workDone);
 
-        //Events into manager
-        //manager.insertTopLevelNode();
-        //manager.removeTopLevelNode();
-
-        //manager.removeNodeGeometry();
-
-        //manager.processRequest();
-        //manager.processChildChange();
-        //manager.processGeometryResult();
-
-
-        //Outputs from manager
-        //manager.setClear();
-        //manager.setTLNCallbacks();
-
-        //manager.writeChanges()
-
-
-        //Run in a loop, process all the input events, collect the output events merge with previous and publish
-        // note: inner event processing is a loop, is.. should be synced to attomic/volatile variable that is being watched
-        // when frametime comes around, want to exit out as quick as possible, or make the event publishing
-        // "effectivly immediately", that is, atomicly swap out the render side event updates
-
-        //like
-        // var current = <new events>
-        // var old = getAndSet(this.events, null);
-        // if (old != null) {current = merge(old, current);}
-        // getAndSet(this.events, current);
-        // if (old == null) {cleanAllEventsUpToThisPoint();}//(i.e. clear any buffers or maps containing data revolving around uncommited render thread data events)
-
-        // this creates a lock free event update loop, allowing the render thread to never stall on waiting
-
-        //TODO: NOTE: THIS MUST BE A SINGLE OBJECT THAT IS EXCHANGED
-        // for it to be effectivly synchonized all outgoing events/effects _MUST_ happen at the same time
-        // for this to be lock free an entire object containing ALL the events that must be synced must be exchanged
-
-
-        //TODO: also note! this can be done for the processing of rendered out block models!!
-        // (it might be able to also be put in this thread, maybe? but is proabably worth putting in own thread for latency reasons)
-        if (this.needsWaitForSync) {
-            while (RESULT_HANDLE.get(this) != null && this.running) {
-                try {
-                    Thread.sleep(10);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                }
-            }
+        if (this.needsWaitForSync && this.results != null) {
+            // 先声明等待再复查，避免错过渲染线程的唤醒。
+            this.waitingForRender = true;
+            while (this.running && this.results != null) LockSupport.park();
+            this.waitingForRender = false;
         }
-
 
         var prev = (SyncResults) RESULT_HANDLE.getAndSet(this, null);
         SyncResults results = null;
@@ -545,6 +497,8 @@ public class AsyncNodeManager {
             return;
         }
 
+        if (this.waitingForRender) LockSupport.unpark(this.thread);
+
         //top level node add/remove
         if (!results.tlnDelta.isEmpty()) {
             var iter = results.tlnDelta.intIterator();
@@ -672,20 +626,24 @@ public class AsyncNodeManager {
     private final LongOpenHashSet tlnAdd = new LongOpenHashSet();
     private final LongOpenHashSet tlnRem = new LongOpenHashSet();
 
-    private void addWork() {
-        if (!this.running) {
-            if (this.uncaughtException != null) {
-                throw new RuntimeException(this.uncaughtException);//Propagate internal exception
-            }
-            throw new IllegalStateException("Not running");
-        }
-        this.workCounter.getAndIncrement();
+    private <T> void enqueue(ConcurrentLinkedDeque<T> queue, T value) {
+        // 先计数再发布，任务入队后才唤醒消费者。
+        this.workCounter.incrementAndGet();
+        queue.add(value);
         LockSupport.unpark(this.thread);
     }
 
-    public void submitRequestBatch(MemoryBuffer batch) {//Only called from render thread
-        this.requestBatchQueue.add(batch);
-        this.addWork();
+    private void submitBatch(ConcurrentLinkedDeque<MemoryBuffer> queue, MemoryBuffer batch) {
+        if (this.running) {
+            this.enqueue(queue, batch);
+            return;
+        }
+        batch.free();
+        if (this.uncaughtException != null) throw new RuntimeException(this.uncaughtException);
+    }
+
+    public void submitRequestBatch(MemoryBuffer batch) {
+        this.submitBatch(this.requestBatchQueue, batch);
     }
 
     private void submitChildChange(WorldSection section) {
@@ -693,8 +651,7 @@ public class AsyncNodeManager {
             return;
         }
         section.acquire();//We must acquire the section before putting in the queue
-        this.childUpdateQueue.add(section);
-        this.addWork();
+        this.enqueue(this.childUpdateQueue, section);
     }
 
     private void submitGeometryResult(BuiltSection geometry) {
@@ -702,13 +659,11 @@ public class AsyncNodeManager {
             geometry.free();
             return;
         }
-        this.geometryUpdateQueue.add(geometry);
-        this.addWork();
+        this.enqueue(this.geometryUpdateQueue, geometry);
     }
 
     public void submitRemoveBatch(MemoryBuffer batch) {//Only called from render thread
-        this.removeBatchQueue.add(batch);
-        this.addWork();
+        this.submitBatch(this.removeBatchQueue, batch);
     }
 
     public void addTopLevel(long section) {//Only called from render thread
@@ -819,7 +774,7 @@ public class AsyncNodeManager {
     }
 
     public boolean hasWork() {
-        return this.workCounter.get()!=0 || RESULT_HANDLE.get(this) != null;
+        return this.workCounter.get()!=0 || this.results != null;
     }
 
     public void worldEvent(WorldSection section, int flags, int neighborMask) {

@@ -13,11 +13,18 @@ public final class TrackLodReplacement {
     private TrackLodReplacement() {}
 
     public static boolean isTrack(BlockState state) {
-        for (Class<?> type = state.getBlock().getClass(); type != null; type = type.getSuperclass()) {
-            if (type.getName().equals("com.simibubi.create.content.trains.track.TrackBlock")) return true;
-        }
-        return false;
+        return TRACK_TYPES.get(state.getBlock().getClass());
     }
+
+    private static final ClassValue<Boolean> TRACK_TYPES = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            for (; type != null; type = type.getSuperclass()) {
+                if (type.getName().equals("com.simibubi.create.content.trains.track.TrackBlock")) return true;
+            }
+            return false;
+        }
+    };
 
     public static void upload(Collection<BlockPos> blocks) {
         int capacity = 1;

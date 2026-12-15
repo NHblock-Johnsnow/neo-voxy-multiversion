@@ -21,6 +21,10 @@ public final class LodPipelineHooks {
     public interface Renderer {
         void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc);
 
+        default boolean needsVanillaDepth() { return false; }
+
+        default boolean hasContent() { return true; }
+
         default void onResourceReload() {}
     }
 
@@ -43,9 +47,50 @@ public final class LodPipelineHooks {
         }
     }
 
+    public static boolean needsVanillaDepth() {
+        for (Renderer renderer : RENDERERS) {
+            if (renderer.needsVanillaDepth()) return true;
+        }
+        return false;
+    }
+
     public static void beforeTranslucent(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
-        if (RENDERERS.isEmpty()) return;
-        renderStateGuarded(() -> {
+        for (Renderer renderer : RENDERERS) {
+            if (!renderer.hasContent()) continue;
+            renderStateGuarded(pipeline, viewport, depthFunc);
+            return;
+        }
+    }
+
+    private static long textureBinding(int unit) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        return Integer.toUnsignedLong(glGetInteger(GL_TEXTURE_BINDING_2D))
+                | ((long) glGetIntegeri(GL_SAMPLER_BINDING, unit) << 32);
+    }
+
+    private static void restoreTexture(int unit, long binding) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        glBindTexture(GL_TEXTURE_2D, (int) binding);
+        glBindSampler(unit, (int) (binding >>> 32));
+    }
+
+    private static void renderStateGuarded(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
+        int program = glGetInteger(GL_CURRENT_PROGRAM);
+        int vao = glGetInteger(GL_VERTEX_ARRAY_BINDING);
+        int activeTexture = glGetInteger(GL_ACTIVE_TEXTURE);
+        long texture0 = textureBinding(0);
+        long texture1 = textureBinding(1);
+        glActiveTexture(activeTexture);
+        boolean depthTest = glIsEnabled(GL_DEPTH_TEST);
+        int savedDepthFunc = glGetInteger(GL_DEPTH_FUNC);
+        boolean depthMask = glGetInteger(GL_DEPTH_WRITEMASK) != 0;
+        boolean cull = glIsEnabled(GL_CULL_FACE);
+        boolean blend = glIsEnabled(GL_BLEND);
+        int blendSrcRgb = glGetInteger(GL_BLEND_SRC_RGB);
+        int blendDstRgb = glGetInteger(GL_BLEND_DST_RGB);
+        int blendSrcAlpha = glGetInteger(GL_BLEND_SRC_ALPHA);
+        int blendDstAlpha = glGetInteger(GL_BLEND_DST_ALPHA);
+        try {
             for (Renderer renderer : RENDERERS) {
                 try {
                     renderer.render(pipeline, viewport, depthFunc);
@@ -56,43 +101,14 @@ public final class LodPipelineHooks {
                     }
                 }
             }
-        });
-    }
-
-    private static void renderStateGuarded(Runnable body) {
-        int program = glGetInteger(GL_CURRENT_PROGRAM);
-        int vao = glGetInteger(GL_VERTEX_ARRAY_BINDING);
-        int activeTexture = glGetInteger(GL_ACTIVE_TEXTURE);
-        long[] bindings = new long[2];
-        for (int unit = 0; unit < bindings.length; unit++) {
-            glActiveTexture(GL_TEXTURE0 + unit);
-            // 一个槽保存纹理和 sampler，避免额外分配数组。
-            bindings[unit] = Integer.toUnsignedLong(glGetInteger(GL_TEXTURE_BINDING_2D))
-                    | ((long) glGetIntegeri(GL_SAMPLER_BINDING, unit) << 32);
-        }
-        glActiveTexture(activeTexture);
-        boolean depthTest = glIsEnabled(GL_DEPTH_TEST);
-        int depthFunc = glGetInteger(GL_DEPTH_FUNC);
-        boolean depthMask = glGetInteger(GL_DEPTH_WRITEMASK) != 0;
-        boolean cull = glIsEnabled(GL_CULL_FACE);
-        boolean blend = glIsEnabled(GL_BLEND);
-        int blendSrcRgb = glGetInteger(GL_BLEND_SRC_RGB);
-        int blendDstRgb = glGetInteger(GL_BLEND_DST_RGB);
-        int blendSrcAlpha = glGetInteger(GL_BLEND_SRC_ALPHA);
-        int blendDstAlpha = glGetInteger(GL_BLEND_DST_ALPHA);
-        try {
-            body.run();
         } finally {
-            for (int unit = 0; unit < bindings.length; unit++) {
-                glActiveTexture(GL_TEXTURE0 + unit);
-                glBindTexture(GL_TEXTURE_2D, (int) bindings[unit]);
-                glBindSampler(unit, (int) (bindings[unit] >>> 32));
-            }
+            restoreTexture(0, texture0);
+            restoreTexture(1, texture1);
             glActiveTexture(activeTexture);
             GlStateManager._glUseProgram(program);
             GlStateManager._glBindVertexArray(vao);
             if (depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-            glDepthFunc(depthFunc);
+            glDepthFunc(savedDepthFunc);
             glDepthMask(depthMask);
             if (cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
             if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
