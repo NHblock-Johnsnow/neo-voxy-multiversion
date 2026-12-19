@@ -219,18 +219,25 @@ public final class LodPipelineHooks {
         }
     }
 
+    private static long saveBinding(int unit) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        return Integer.toUnsignedLong(glGetInteger(GL_TEXTURE_BINDING_2D))
+                | ((long) glGetIntegeri(GL_SAMPLER_BINDING, unit) << 32);
+    }
+
+    private static void restoreBinding(int unit, long binding) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        glBindTexture(GL_TEXTURE_2D, (int) binding);
+        glBindSampler(unit, (int) (binding >>> 32));
+    }
+
     /** 捕获并恢复联动渲染器可能修改的 OpenGL 状态。 */
     public static void renderStateGuarded(Runnable body) {
         int previousProgram = glGetInteger(GL_CURRENT_PROGRAM);
         int previousVao = glGetInteger(GL_VERTEX_ARRAY_BINDING);
         int previousActiveTexture = glGetInteger(GL_ACTIVE_TEXTURE);
-        long[] previousBindings = new long[4];
-        for (int unit = 0; unit < previousBindings.length; unit++) {
-            glActiveTexture(GL_TEXTURE0 + unit);
-            // 一个槽保存纹理和 sampler，避免额外分配数组。
-            previousBindings[unit] = Integer.toUnsignedLong(glGetInteger(GL_TEXTURE_BINDING_2D))
-                    | ((long) glGetIntegeri(GL_SAMPLER_BINDING, unit) << 32);
-        }
+        long slot0 = saveBinding(0), slot1 = saveBinding(1);
+        long slot2 = saveBinding(2), slot3 = saveBinding(3);
         glActiveTexture(previousActiveTexture);
 
         boolean previousDepthTest = glIsEnabled(GL_DEPTH_TEST);
@@ -249,11 +256,10 @@ public final class LodPipelineHooks {
             body.run();
         } finally {
             // 原生绑定用于同步 GlStateManager 的缓存和实际 OpenGL 状态。
-            for (int unit = 0; unit < previousBindings.length; unit++) {
-                glActiveTexture(GL_TEXTURE0 + unit);
-                glBindTexture(GL_TEXTURE_2D, (int) previousBindings[unit]);
-                glBindSampler(unit, (int) (previousBindings[unit] >>> 32));
-            }
+            restoreBinding(0, slot0);
+            restoreBinding(1, slot1);
+            restoreBinding(2, slot2);
+            restoreBinding(3, slot3);
             glActiveTexture(previousActiveTexture);
             GlStateManager._glUseProgram(previousProgram);
             GlStateManager._glBindVertexArray(previousVao);

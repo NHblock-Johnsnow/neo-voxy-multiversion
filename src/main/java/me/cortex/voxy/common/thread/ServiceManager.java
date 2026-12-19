@@ -20,7 +20,7 @@ public class ServiceManager {
         }
 
         long rand(long size) {
-            return (this.seed = HashCommon.mix(this.seed))%size;
+            return ((this.seed = HashCommon.mix(this.seed)) >>> 1) % size;
         }
     }
 
@@ -64,14 +64,14 @@ public class ServiceManager {
     }
 
     private int runAJob0() {//Executes a single job on the current thread
-        if (this.services.length == 0) return 1;
         var ctx = this.accelerationContext.get();
         outer:
         while (true) {
-            long skipMsk = 0;
+            boolean limited = false;
             var services = this.services;//Capture the current services array
             if (services.length == 0) return 1;
             if (this.totalJobs.get()==0) return 1;
+            int active = 0;
             long totalWeight = 0;
             int shiftFactor = ((ctx.shiftFactor++)&Integer.MAX_VALUE)%services.length;//We cycle and shift the starting service when choosing to prevent bias
             Service selectedService = null;
@@ -82,36 +82,33 @@ public class ServiceManager {
                     continue outer;//We need to refetch the array and start over
                 }
                 if (service.limiter!=null && !service.limiter.getAsBoolean()) {
-                    skipMsk |= 1L<<i;
+                    limited = true;
                     continue;
                 }
                 long jc = service.numJobs();
-                if (jc!=0&&selectedService==null) selectedService=service;
+                if (jc == 0) continue;
+                active++;
+                selectedService = service;
                 totalWeight += jc * service.weight;
             }
-            if (totalWeight == 0) return skipMsk!=0?3:2;
+            if (totalWeight == 0) return limited ? 3 : 2;
 
-            long sample = ctx.rand(totalWeight);//Random number
-
-            for (int i = 0; i < services.length; i++) {
-                int idx = (i+shiftFactor)%services.length;
-                var service = services[idx];
-                if (service.limiter!=null && (((skipMsk&(1L<<i))!=0)|| !service.limiter.getAsBoolean())) {
-                    skipMsk |= 1L<<i;
-                    continue;
-                }
-                sample -= service.numJobs() * service.weight;
-                if (sample<=0) {
-                    selectedService = service;
-                    break;
+            // 只有一个可运行服务时直接执行，省去第二轮遍历。
+            if (active > 1) {
+                selectedService = null;
+                long sample = ctx.rand(totalWeight);
+                for (int i = 0; i < services.length; i++) {
+                    var service = services[(i + shiftFactor) % services.length];
+                    if (service.limiter != null && !service.limiter.getAsBoolean()) continue;
+                    sample -= service.numJobs() * service.weight;
+                    if (sample < 0) {
+                        selectedService = service;
+                        break;
+                    }
                 }
             }
 
-            if (selectedService == null) {
-                return skipMsk!=0?3:2;
-            }
-
-            if (!selectedService.isLive()) {
+            if (selectedService == null || !selectedService.isLive()) {
                 continue;//Failed to select a live service, try again
             }
 
@@ -131,7 +128,6 @@ public class ServiceManager {
         }
         this.isShutdown = true;
         while (this.services.length != 0) {
-            Thread.yield();
             synchronized (this) {
                 for (var s : this.services) {
                     if (s.isLive()) {
@@ -139,9 +135,10 @@ public class ServiceManager {
                     }
                 }
             }
+            if (this.services.length != 0) java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
         }
         while (this.totalJobs.get()!=0) {
-            Thread.yield();
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
         }
     }
 
@@ -161,8 +158,11 @@ public class ServiceManager {
         this.services = newServices;
     }
 
-    void execute(Service service) {
+    void registerJob() {
         this.totalJobs.incrementAndGet();
+    }
+
+    void wakeWorker() {
         this.jobRelease.accept(1);
     }
 

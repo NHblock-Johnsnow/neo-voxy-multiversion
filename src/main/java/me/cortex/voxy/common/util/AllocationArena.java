@@ -52,6 +52,10 @@ public class AllocationArena {
     }
 
 
+    public boolean canAlloc(int size) {
+        return this.totalSize + size <= this.sizeLimit || this.FREE.iterator(((long) size << ADDR_BITS) - 1).hasNext();
+    }
+
     public long alloc(int size) {
         if (size == 0) throw new IllegalArgumentException();
         var iter = this.FREE.iterator(((long) size << ADDR_BITS)-1);

@@ -33,8 +33,14 @@ public class Service {
             Logger.error("Tried executing on a dead service");
             return;
         }
+        // 先登记全局任务，避免其他工作线程提前取得许可。
+        this.sm.registerJob();
         this.tasks.release();
-        this.sm.execute(this);
+        if (this.isStopping) {
+            if (this.tasks.tryAcquire()) this.sm.remJobs(1);
+            return;
+        }
+        this.sm.wakeWorker();
     }
 
     boolean runJob() {
@@ -58,7 +64,6 @@ public class Service {
 
     public void blockTillEmpty() {
         while (this.isLive() && this.numJobs() != 0) {
-            Thread.yield();
             try {
                 Thread.sleep(10);
             } catch (InterruptedException e) {

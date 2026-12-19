@@ -164,54 +164,26 @@ public class RenderGenerationService {
             }
             return;
         }
-        section.assertNotFree();
-        BuiltSection mesh = null;
-
-
+        BuiltSection mesh;
         try {
+            section.assertNotFree();
             mesh = factory.generateMesh(section);
         } catch (IdNotYetComputedException e) {
-            {
-                long stamp = this.taskMapLock.writeLock();
-                BuildTask other = this.taskMap.putIfAbsent(task.position, task);
+            mesh = null;
+            long stamp = this.taskMapLock.writeLock();
+            BuildTask other;
+            try {
+                other = this.taskMap.putIfAbsent(task.position, task);
+            } finally {
                 this.taskMapLock.unlockWrite(stamp);
-
-                if (other != null) {//Weve been replaced
-                    //Request the block
-                    if (e.isIdBlockId) {
-                        if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
-                            if (seenMissedIds.add(e.id)) {
-                                this.modelBakery.requestBlockBake(e.id);
-                            }
-                        }
-                    }
-                    //Exchange info
-                    if (task.hasDoneModelRequestInner) {
-                        other.hasDoneModelRequestInner = true;
-                    }
-                    if (task.hasDoneModelRequestOuter) {
-                        other.hasDoneModelRequestOuter = true;
-                    }
-                    if (task.section != null) {
-                        this.holdingSectionCount.decrementAndGet();
-                    }
-                    task.section = null;
-                    shouldFreeSection = true;
-                    task = null;
-                }
             }
-            if (task != null) {
-                //This is our task
-
-                //Request the block
-                if (e.isIdBlockId) {
-                    if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
-                        if (seenMissedIds.add(e.id)) {
-                            this.modelBakery.requestBlockBake(e.id);
-                        }
-                    }
-                }
-
+            if (e.isIdBlockId && !this.modelBakery.factory.hasModelForBlockId(e.id) && seenMissedIds.add(e.id)) {
+                this.modelBakery.requestBlockBake(e.id);
+            }
+            if (other != null) {
+                if (task.hasDoneModelRequestInner) other.hasDoneModelRequestInner = true;
+                if (task.hasDoneModelRequestOuter) other.hasDoneModelRequestOuter = true;
+            } else {
                 if (task.hasDoneModelRequestOuter || task.hasDoneModelRequestInner) {
                     MESH_FAILED_COUNTER.incrementAndGet();
                 }
@@ -256,13 +228,14 @@ public class RenderGenerationService {
                 this.taskQueueCount.incrementAndGet();
                 if (!e.isIdBlockId || !this.waitForModel(e.id, task)) this.schedule(task);
             }
-        }
-
-        if (shouldFreeSection) {
-            if (task != null && task.section != null) {
-                this.holdingSectionCount.decrementAndGet();
+        } finally {
+            if (shouldFreeSection) {
+                if (task.section != null) {
+                    this.holdingSectionCount.decrementAndGet();
+                    task.section = null;
+                }
+                section.release();
             }
-            section.release();
         }
 
         if (mesh != null) {//If the mesh is null it means it didnt finish, so dont submit

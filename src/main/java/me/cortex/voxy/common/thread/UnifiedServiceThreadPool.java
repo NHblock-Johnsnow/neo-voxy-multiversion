@@ -23,7 +23,8 @@ public class UnifiedServiceThreadPool {
 
     private final void release(int i) {this.groupSemaphore.pooledRelease(i);}
 
-    public boolean setNumThreads(int threads) {
+    public synchronized boolean setNumThreads(int threads) {
+        if (threads < 0) throw new IllegalArgumentException("Negative thread count");
         synchronized (this.threads) {
             int diff = threads - this.threads.size();
             if (diff==0) return false;//Already correct
@@ -39,44 +40,41 @@ public class UnifiedServiceThreadPool {
                 }
             }
         }
-        while (true) {
-            synchronized (this.threads) {
-                if (this.threads.size() == threads) return true;
-            }
-            try {
-                Thread.sleep(50);
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
+        awaitCount(threads);
+        return true;
+    }
+
+    private void awaitCount(int target) {
+        boolean interrupted = false;
+        synchronized (this.threads) {
+            while (this.threads.size() != target) {
+                try {
+                    this.threads.wait();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
             }
         }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 
     private void workerThread() {
-        this.selfBlock.acquire();
-
-        //We are exiting, remove self from list of threads
-        synchronized (this.threads) {
-            this.threads.remove(Thread.currentThread());
+        try {
+            this.selfBlock.acquire();
+        } finally {
+            synchronized (this.threads) {
+                this.threads.remove(Thread.currentThread());
+                this.threads.notifyAll();
+            }
         }
     }
 
-    public void shutdown() {
+    public synchronized void shutdown() {
         this.serviceManager.shutdown();
-        this.selfBlock.release(10000);
-        while (true) {
-            synchronized (this.threads) {
-                if (this.threads.isEmpty()) {
-                    break;
-                }
-            }
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
-            }
+        synchronized (this.threads) {
+            this.selfBlock.release(this.threads.size());
         }
+        awaitCount(0);
         this.selfBlock.free();
     }
-
-
 }

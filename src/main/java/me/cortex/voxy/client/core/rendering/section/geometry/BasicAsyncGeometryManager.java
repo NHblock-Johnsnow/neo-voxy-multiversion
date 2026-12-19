@@ -27,6 +27,25 @@ public class BasicAsyncGeometryManager implements IGeometryManager {
     //Note!: the int part is an unsigned int ptr, must be scaled by GEOMETRY_ELEMENT_SIZE
     private final Int2ObjectOpenHashMap<MemoryBuffer> heapUploads = new Int2ObjectOpenHashMap<>(1024);//Uploads into the buffer at the given location
     private final IntOpenHashSet heapRemoveUploads = new IntOpenHashSet(1024);//Any removals are added here, so that it can be properly synced
+    private volatile boolean allocationStalled;
+
+    public boolean isAllocationStalled() {
+        return this.allocationStalled;
+    }
+
+    private static int allocationSize(int size) {
+        return (size + 127) & ~127;
+    }
+
+    public boolean canUpload(BuiltSection section) {
+        if (section.isEmpty()) return true;
+        int size = allocationSize((int) (section.geometryBuffer.size / GEOMETRY_ELEMENT_SIZE));
+        if (this.allocationHeap.canAlloc(size)) return true;
+        // 仅在实际回收空间后重试，避免碎片化时反复分配。
+        this.allocationStalled = true;
+        return false;
+    }
+
     private long usedCapacity = 0;
 
     public BasicAsyncGeometryManager(int maxSectionCount, long geometryCapacity) {
@@ -94,6 +113,7 @@ public class BasicAsyncGeometryManager implements IGeometryManager {
         int ptr = oldMetadata.geometryPtr;
         //Free from the heap
         this.usedCapacity -= this.allocationHeap.free(Integer.toUnsignedLong(ptr));
+        if (this.allocationStalled) this.allocationStalled = false;
         //Free the upload if it was uploading
         var buf = this.heapUploads.remove(ptr);
         if (buf != null) {
@@ -107,7 +127,7 @@ public class BasicAsyncGeometryManager implements IGeometryManager {
         if ((section.geometryBuffer.size%GEOMETRY_ELEMENT_SIZE)!=0) throw new IllegalStateException();
         int size = (int) (section.geometryBuffer.size/GEOMETRY_ELEMENT_SIZE);
         //clamp size upwards to ranges of 127
-        int upsized = (size+127)&~127;
+        int upsized = allocationSize(size);
         //Address
         int addr = (int)this.allocationHeap.alloc(upsized);
         if (addr == -1) {

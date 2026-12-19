@@ -105,14 +105,8 @@ public class NodeCleaner {
     }
 
     private boolean shouldCleanGeometry() {
-        if (false) {
-            //If used more than 75% of geometry buffer
-            long used = this.nodeManager.getUsedGeometryCapacity();
-            return 3 < ((double) used) / ((double) (this.nodeManager.getGeometryCapacity() - used));
-        } else {
-            long remaining = this.nodeManager.getGeometryCapacity() - this.nodeManager.getUsedGeometryCapacity();
-            return remaining < 256_000_000;//If less than 256 mb free memory
-        }
+        return this.nodeManager.isGeometryAllocationStalled()
+                || this.nodeManager.getGeometryCapacity() - this.nodeManager.getUsedGeometryCapacity() < 256_000_000;
     }
 
     public void updateIds(IntOpenHashSet collection) {
