@@ -64,8 +64,9 @@ public class MemoryBuffer extends TrackedObject {
     }
 
     public MemoryBuffer copy() {
+        super.assertNotFreed();
         var copy = new MemoryBuffer(this.size);
-        this.cpyTo(copy.address);
+        UnsafeUtil.memcpy(this.address, copy.address, this.size);
         return copy;
     }
 

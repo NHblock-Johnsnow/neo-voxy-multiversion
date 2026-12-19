@@ -16,6 +16,7 @@ import java.util.function.Predicate;
 
 /** 在 CPU 端收集兼容模组网格，并按固定顶点步长上传到 GPU。 */
 public final class DistantMeshBuilder {
+    private static final Direction[] DIRECTIONS = Direction.values();
     private ByteBuffer buffer;
     private int vertexCount;
     private final boolean allowLod;
@@ -138,7 +139,7 @@ public final class DistantMeshBuilder {
                            net.neoforged.neoforge.client.model.data.ModelData modelData) {
         this.random.setSeed(42);
         for (var layer : model.getRenderTypes(state, this.random, modelData)) {
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : DIRECTIONS) {
                 if (faceHidden != null && faceHidden.test(direction)) {
                     continue;
                 }
@@ -168,7 +169,7 @@ public final class DistantMeshBuilder {
                                 net.neoforged.neoforge.client.model.data.ModelData modelData,
                                 Predicate<Direction> faceHidden) {
         this.random.setSeed(42);
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : DIRECTIONS) {
             if (faceHidden != null && faceHidden.test(direction)) {
                 continue;
             }
@@ -187,7 +188,7 @@ public final class DistantMeshBuilder {
 
     //Emits every quad of a model under an arbitrary transform (bezier track segments etc.)
     public void transformedModel(BakedModel model, Matrix4f transform, int skyLight, int blockLight) {
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : DIRECTIONS) {
             this.random.setSeed(42);
             for (BakedQuad quad : model.getQuads(null, direction, this.random)) {
                 this.quad(transform, quad, 0, 0, 0, skyLight, blockLight, 0xFFFFFF);

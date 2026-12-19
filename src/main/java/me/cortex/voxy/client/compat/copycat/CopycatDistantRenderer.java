@@ -71,6 +71,8 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
     private double lastScanDistance = -1;
     private boolean candidatesDirty = true;
     private int depthSampler;
+    private final Matrix4f inverseDepthSource = new Matrix4f();
+    private final Matrix4f depthTransform = new Matrix4f();
 
     public CopycatDistantRenderer() {
         active = this;
@@ -300,8 +302,8 @@ public final class CopycatDistantRenderer implements LodPipelineHooks.Renderer, 
         }
         org.lwjgl.opengl.GL45C.glBindTextureUnit(2, pipeline.debugSourceDepthTex());
         org.lwjgl.opengl.GL33C.glBindSampler(2, this.depthSampler);
-        var inverseSource = new Matrix4f(viewport.vanillaProjection).mul(viewport.modelView).invert();
-        var transform = new Matrix4f(viewport.MVP).mul(inverseSource);
+        var inverseSource = this.inverseDepthSource.set(viewport.vanillaProjection).mul(viewport.modelView).invert();
+        var transform = this.depthTransform.set(viewport.MVP).mul(inverseSource);
         try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
             org.lwjgl.opengl.GL20C.glUniformMatrix4fv(8, false, transform.get(stack.mallocFloat(16)));
         }

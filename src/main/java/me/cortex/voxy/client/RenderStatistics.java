@@ -2,9 +2,7 @@ package me.cortex.voxy.client;
 
 import me.cortex.voxy.common.world.WorldEngine;
 
-import java.util.Arrays;
 import java.util.List;
-import java.util.stream.Collectors;
 
 public class RenderStatistics {
     public static boolean enabled = false;
@@ -19,18 +17,18 @@ public class RenderStatistics {
         if (!enabled) {
             return;
         }
-        debug.add("HTC: [" + Arrays.stream(flipCopy(RenderStatistics.hierarchicalTraversalCounts)).mapToObj(Integer::toString).collect(Collectors.joining(", "))+"]");
-        debug.add("HRS: [" + Arrays.stream(flipCopy(RenderStatistics.hierarchicalRenderSections)).mapToObj(Integer::toString).collect(Collectors.joining(", "))+"]");
-        debug.add("VS: [" + Arrays.stream(flipCopy(RenderStatistics.visibleSections)).mapToObj(Integer::toString).collect(Collectors.joining(", "))+"]");
-        debug.add("QC: [" + Arrays.stream(flipCopy(RenderStatistics.quadCount)).mapToObj(Integer::toString).collect(Collectors.joining(", "))+"]");
+        debug.add(format("HTC", hierarchicalTraversalCounts));
+        debug.add(format("HRS", hierarchicalRenderSections));
+        debug.add(format("VS", visibleSections));
+        debug.add(format("QC", quadCount));
     }
 
-    private static int[] flipCopy(int[] array) {
-        int[] ret = new int[array.length];
-        int i = ret.length;
-        for (int j : array) {
-            ret[--i] = j;
+    private static String format(String name, int[] counts) {
+        var line = new StringBuilder(64).append(name).append(": [");
+        for (int i = counts.length - 1; i >= 0; i--) {
+            line.append(counts[i]);
+            if (i != 0) line.append(", ");
         }
-        return ret;
+        return line.append(']').toString();
     }
 }

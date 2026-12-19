@@ -68,6 +68,8 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
     //Diagnostics for /voxy debug trains: how many carriages the last frame actually drew
     public static volatile int lastFrameCarriagesDrawn;
     private static final ArrayList<DepthDraw> DEPTH_DRAWS = new ArrayList<>();
+    private static final Matrix4f DEPTH_SOURCE = new Matrix4f();
+    private static final Matrix4f DEPTH_TRANSFORM = new Matrix4f();
     private static int depthDrawCount;
     private final Matrix4f drawTransform = new Matrix4f();
     private final Matrix4f drawModel = new Matrix4f();
@@ -359,9 +361,8 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
         glUniform1i(13, depthFunc == GL_GEQUAL ? 1 : 0);
         DistantShaders.bindTextures();
 
-        var sourceViewProjection = new Matrix4f(viewport.vanillaProjection).mul(viewport.modelView);
+        var sourceViewProjection = DEPTH_SOURCE.set(viewport.vanillaProjection).mul(viewport.modelView);
         boolean curved = DistantShaders.uploadWorldCurvature(sourceViewProjection, viewport);
-        var transform = new Matrix4f();
         if (curved) {
             DistantShaders.uploadMatrixAt(8, viewport.MVP);
             for (int i = 0; i < depthDrawCount; i++) {
@@ -371,6 +372,7 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
             }
         } else {
             try (var stack = MemoryStack.stackPush()) {
+                var transform = DEPTH_TRANSFORM;
                 var lodTransform = stack.mallocFloat(16);
                 for (int i = 0; i < depthDrawCount; i++) {
                     var draw = DEPTH_DRAWS.get(i);

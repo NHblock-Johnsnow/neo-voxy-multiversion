@@ -61,6 +61,7 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
  * 应用能源 2（AE2）全系列线缆、简化面板部件与 6 向分面伪装板的远景多级 LOD 渲染器。
  */
 public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
+    private static final Direction[] DIRECTIONS = Direction.values();
     private static final int BUCKET_SHIFT = 3, BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
     private static final int MAX_BAKES_IN_FLIGHT = 2, MAX_RUN_LENGTH = 4;
     private static final double CANDIDATE_PADDING = 58.0;
@@ -597,7 +598,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         int fbTint = 0xFFFFFF;
         boolean hasFb = false;
 
-        for (Direction dir : Direction.values()) {
+        for (Direction dir : DIRECTIONS) {
             int d = dir.get3DDataValue();
             net.minecraft.client.renderer.block.model.BakedQuad chosen = null;
             for (RenderType layer : model.getRenderTypes(state, random, ModelData.EMPTY)) {
@@ -744,7 +745,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         emitBox(builder, cx - half, cy - half, cz - half, cx + half, cy + half, cz + half, u0, v0, u1, v1, sky, block, tint);
 
         int conn = e.connections() & 0x3F, fac = e.facadeMask() & 0x3F;
-        for (Direction dir : Direction.values()) {
+        for (Direction dir : DIRECTIONS) {
             int bit = 1 << dir.get3DDataValue();
             if ((conn & bit) == 0 || (fac & bit) != 0) continue;
             float x0 = cx - half, y0 = cy - half, z0 = cz - half, x1 = cx + half, y1 = cy + half, z1 = cz + half;
@@ -771,7 +772,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         int mask = e.parts() & 0x3F, fac = e.facadeMask() & 0x3F;
         short[] partItems = e.partItems();
         int fallbackColor = blendRgb(0x3E434D, e.colorRgb(), 0.25f);
-        for (Direction dir : Direction.values()) {
+        for (Direction dir : DIRECTIONS) {
             int d = dir.get3DDataValue();
             if ((mask & (1 << d)) == 0 || (fac & (1 << d)) != 0) continue;
             float x0 = lx + 0.1875f, y0 = ly + 0.1875f, z0 = lz + 0.1875f;
@@ -795,7 +796,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
                                     Ae2Compat.CableEntry e, int sky, int block, FacadeVisual[] visuals) {
         int fac = e.facadeMask() & 0x3F;
         short[] indices = e.facades();
-        for (Direction dir : Direction.values()) {
+        for (Direction dir : DIRECTIONS) {
             int d = dir.get3DDataValue();
             if ((fac & (1 << d)) == 0) continue;
             int pi = indices[d] & 0xFFFF;

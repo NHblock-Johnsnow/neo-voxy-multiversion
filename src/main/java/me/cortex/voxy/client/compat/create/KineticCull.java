@@ -12,6 +12,7 @@ import net.minecraft.world.phys.Vec3;
 import java.util.function.Consumer;
 
 public final class KineticCull {
+    private static final net.minecraft.core.Direction[] DIRECTIONS = net.minecraft.core.Direction.values();
     private KineticCull() {}
 
     //Constant consumers so the per-frame collectCrumblingInstances walk never allocates.
@@ -125,7 +126,7 @@ public final class KineticCull {
                     && opaqueNeighbor(level, pos.relative(net.minecraft.core.Direction.get(
                             net.minecraft.core.Direction.AxisDirection.NEGATIVE, axis)));
         }
-        for (net.minecraft.core.Direction direction : net.minecraft.core.Direction.values()) {
+        for (net.minecraft.core.Direction direction : DIRECTIONS) {
             if (!opaqueNeighbor(level, pos.relative(direction))) {
                 return false;
             }

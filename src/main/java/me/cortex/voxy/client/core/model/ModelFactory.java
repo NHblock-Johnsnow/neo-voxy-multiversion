@@ -57,6 +57,7 @@ import static org.lwjgl.opengl.GL11.*;
  * idMappings 是地形网格热路径使用的定长查找表，布局不能与 shader 或缓存格式脱节。
  */
 public class ModelFactory {
+    private static final Direction[] DIRECTIONS = Direction.values();
     public static final int MODEL_TEXTURE_SIZE = 16;
     public static final int LAYERS = Integer.numberOfTrailingZeros(MODEL_TEXTURE_SIZE);
 
@@ -635,7 +636,7 @@ public class ModelFactory {
             boolean allTrue = true;
             boolean allFalse = true;
             //Guestimation test for if the block culls itself
-            for (var dir : Direction.values()) {
+            for (var dir : DIRECTIONS) {
                 if (blockState.skipRendering(blockState, dir)) {
                     allFalse = false;
                 } else {
@@ -1155,7 +1156,7 @@ public class ModelFactory {
 
     private static float[] computeModelDepth(ColourDepthTextureData[] textures, int checkMode, int computeMode) {
         float[] res = new float[6];
-        for (var dir : Direction.values()) {
+        for (var dir : DIRECTIONS) {
             var data = textures[dir.get3DDataValue()];
             float fd = TextureUtils.computeDepth(data, computeMode, checkMode);//Compute the min float depth, smaller means closer to the camera, range 0-1
             //If fd is -1, it means that there was nothing rendered on that face and it should be discarded

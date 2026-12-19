@@ -3,8 +3,6 @@ package me.cortex.voxy.client.core.rendering.building;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 
-import java.util.Arrays;
-
 public final class BuiltSection {
     public static final boolean VERIFY_BUILT_SECTION_OFFSETS = VoxyCommon.isVerificationFlagOn("verifyBuiltSectionOffsets");
     public final long position;
@@ -43,7 +41,17 @@ public final class BuiltSection {
     }
 
     public BuiltSection clone() {
-        return new BuiltSection(this.position, this.childExistence, this.aabb, this.geometryBuffer!=null?this.geometryBuffer.copy():null, this.offsets!=null?Arrays.copyOf(this.offsets, this.offsets.length):null, this.occupancy!=null?this.occupancy.copy():null);
+        int[] offsets = this.offsets == null ? null : this.offsets.clone();
+        MemoryBuffer geometry = this.geometryBuffer == null ? null : this.geometryBuffer.copy();
+        MemoryBuffer occupancy = null;
+        try {
+            if (this.occupancy != null) occupancy = this.occupancy.copy();
+            return new BuiltSection(this.position, this.childExistence, this.aabb, geometry, offsets, occupancy);
+        } catch (RuntimeException | Error failure) {
+            if (geometry != null) geometry.free();
+            if (occupancy != null) occupancy.free();
+            throw failure;
+        }
     }
 
     public void free() {

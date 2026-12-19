@@ -32,6 +32,7 @@ import java.util.Map;
  * 统一通过 CableBusContainer + ClassValue 方法缓存采集，未安装 AE2 时所有入口直接短路。
  */
 public final class Ae2Compat {
+    private static final Direction[] DIRECTIONS = Direction.values();
     public static final boolean ENABLED = ModList.get().isLoaded("ae2");
     public static final byte CABLE_NONE = 0, CABLE_GLASS = 1, CABLE_COVERED = 2,
             CABLE_SMART = 3, CABLE_DENSE_COVERED = 4, CABLE_DENSE_SMART = 5;
@@ -242,7 +243,7 @@ public final class Ae2Compat {
             Object facadeContainer = a.getFacadeContainer != null ? a.getFacadeContainer.invoke(container) : null;
             Method fcGetFacade = facadeContainer != null ? a.resolveGetFacade(facadeContainer.getClass()) : null;
 
-            for (Direction dir : Direction.values()) {
+            for (Direction dir : DIRECTIONS) {
                 int d = dir.get3DDataValue();
                 Object sidePart = a.getPart.invoke(container, dir);
                 if (sidePart != null) {
@@ -357,7 +358,7 @@ public final class Ae2Compat {
             if (this.isConnected == null) return 0;
             byte mask = 0;
             try {
-                for (Direction dir : Direction.values()) {
+                for (Direction dir : DIRECTIONS) {
                     if (Boolean.TRUE.equals(this.isConnected.invoke(center, dir))) mask |= (byte) (1 << dir.get3DDataValue());
                 }
             } catch (Throwable ignored) {}

@@ -115,7 +115,7 @@ public final class LodPipelineHooks {
                 try {
                     long start = VoxyProfile.begin();
                     renderer.renderTranslucent(pipeline, viewport, depthFunc);
-                    VoxyProfile.end("render/" + renderer.getClass().getSimpleName(), start);
+                    if (start != 0L) VoxyProfile.end("render/" + renderer.getClass().getSimpleName(), start);
                 } catch (Throwable error) {
                     logRendererFailure("LOD translucent render hook failed (logged once)", error);
                 }
@@ -138,7 +138,7 @@ public final class LodPipelineHooks {
                 try {
                     long start = VoxyProfile.begin();
                     renderer.render(pipeline, viewport, depthFunc);
-                    VoxyProfile.end("render/" + renderer.getClass().getSimpleName(), start);
+                    if (start != 0L) VoxyProfile.end("render/" + renderer.getClass().getSimpleName(), start);
                 } catch (Throwable error) {
                     pipeline.staticMeshes.discard();
                     logRendererFailure("LOD pipeline render hook failed (logged once)", error);
@@ -220,8 +220,7 @@ public final class LodPipelineHooks {
     }
 
     private static long saveBinding(int unit) {
-        glActiveTexture(GL_TEXTURE0 + unit);
-        return Integer.toUnsignedLong(glGetInteger(GL_TEXTURE_BINDING_2D))
+        return Integer.toUnsignedLong(glGetIntegeri(GL_TEXTURE_BINDING_2D, unit))
                 | ((long) glGetIntegeri(GL_SAMPLER_BINDING, unit) << 32);
     }
 
@@ -238,7 +237,6 @@ public final class LodPipelineHooks {
         int previousActiveTexture = glGetInteger(GL_ACTIVE_TEXTURE);
         long slot0 = saveBinding(0), slot1 = saveBinding(1);
         long slot2 = saveBinding(2), slot3 = saveBinding(3);
-        glActiveTexture(previousActiveTexture);
 
         boolean previousDepthTest = glIsEnabled(GL_DEPTH_TEST);
         int previousDepthFunc = glGetInteger(GL_DEPTH_FUNC);

@@ -91,24 +91,32 @@ public final class SurfaceWorldView implements AutoCloseable {
         long[] data = dense(section);
         boolean resolve = section.lvl != 0 && section.getSurfaceData().mode() != 0;
         if (data != null && !resolve) return data;
-        long[] output = data;
         if (data == null) {
             if (this.scratch == null) this.scratch = new long[32768];
-            Arrays.fill(this.scratch, section.getUniformValue());
-            output = this.scratch;
-        }
-        if (resolve) {
-            for (int index = 0; index < 32768; index++) {
-                long value = data == null ? section.getUniformValue() : data[index];
-                long resolved = this.resolve(section, index, value);
-                if (resolved == value) continue;
-                if (output == data) {
-                    if (this.scratch == null) this.scratch = new long[32768];
-                    System.arraycopy(data, 0, this.scratch, 0, 32768);
-                    output = this.scratch;
-                }
-                output[index] = resolved;
+            long value = section.getUniformValue();
+            Arrays.fill(this.scratch, value);
+            if (!resolve) return this.scratch;
+
+            // 普通均匀段只需解析顶层，表层标记仍需逐点检查覆盖状态。
+            boolean carrier = Mapper.isSurfaceCarrier(value);
+            if (!carrier && Mapper.isAir(value)) return this.scratch;
+            for (int i = carrier ? 0 : 31 << 10; i < 32768; i++) {
+                this.scratch[i] = this.resolve(section, i, value);
             }
+            return this.scratch;
+        }
+
+        long[] output = data;
+        for (int index = 0; index < 32768; index++) {
+            long value = data[index];
+            long resolved = this.resolve(section, index, value);
+            if (resolved == value) continue;
+            if (output == data) {
+                if (this.scratch == null) this.scratch = new long[32768];
+                System.arraycopy(data, 0, this.scratch, 0, 32768);
+                output = this.scratch;
+            }
+            output[index] = resolved;
         }
         return output;
     }
@@ -155,6 +163,10 @@ public final class SurfaceWorldView implements AutoCloseable {
         boolean resolve = section.lvl != 0 && section.getSurfaceData().mode() != 0;
         if (data == null && !resolve) {
             Arrays.fill(output, offset, offset + 1024, raw(section, 0));
+            return true;
+        }
+        if (!resolve && dy != 0) {
+            System.arraycopy(data, dy < 0 ? 31 << 10 : 0, output, offset, 1024);
             return true;
         }
         for (int i = 0; i < 1024; i++) {

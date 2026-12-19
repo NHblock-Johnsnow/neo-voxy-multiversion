@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class KineticSnapshots {
+    private static final net.minecraft.core.Direction[] DIRECTIONS = net.minecraft.core.Direction.values();
     private KineticSnapshots() {}
 
     private static final int CAPTURES_PER_TICK = 64;
@@ -940,7 +941,7 @@ public final class KineticSnapshots {
                 net.minecraft.client.renderer.RenderType.solid(),
                 net.minecraft.client.renderer.RenderType.cutoutMipped(),
                 net.minecraft.client.renderer.RenderType.cutout()}) {
-            for (net.minecraft.core.Direction direction : net.minecraft.core.Direction.values()) {
+            for (net.minecraft.core.Direction direction : DIRECTIONS) {
                 random.setSeed(42);
                 if (!model.getQuads(state, direction, random,
                         net.neoforged.neoforge.client.model.data.ModelData.EMPTY, layer).isEmpty()) {

@@ -49,6 +49,9 @@ import static org.lwjgl.opengl.GL21.GL_PIXEL_PACK_BUFFER_BINDING;
 
 /** 在 CPU 光栅器中生成六面 LOD 纹理，并保留模型层和兼容模组的材质信息。 */
 public class SoftwareModelTextureBakery {
+    private static final Direction[] QUAD_FACES = {
+            Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, null
+    };
     private static final Matrix4f[] VIEWS = new Matrix4f[6];
 
     private final ReuseVertexConsumer opaqueVC = new ReuseVertexConsumer();
@@ -186,8 +189,9 @@ public class SoftwareModelTextureBakery {
         int diagonalFamilies = 0;
         int unculledQuads = 0;
 
+        boolean copycatState = CreateCopycatCompat.isCopycatState(state);
         for (BakedModel bakeModel : bakeModels) {
-            List<RenderType> layers = List.of(layer);
+            List<RenderType> layers = null;
             if (plan.independentModel()) {
                 try {
                     var declaredLayers = bakeModel.getRenderTypes(
@@ -201,18 +205,20 @@ public class SoftwareModelTextureBakery {
             }
 
             var random = new SingleThreadedRandomSource(42L);
-            boolean copycatState = CreateCopycatCompat.isCopycatState(state);
-            boolean copycatsPlusModel = CreateCopycatCompat.isCopycatsPlusModel(bakeModel);
-            for (RenderType renderLayer : layers) {
-                RenderType quadQueryLayer = copycatState && !copycatsPlusModel
-                        ? null : resolveQueryLayer(bakeModel, modelState, modelData, renderLayer);
+            boolean unfiltered = copycatState && !CreateCopycatCompat.isCopycatsPlusModel(bakeModel);
+            // 独立模型已声明的层可直接查询，普通模型保留默认层回退。
+            int count = layers == null ? 1 : layers.size();
+            for (int i = 0; i < count; i++) {
+                RenderType renderLayer = layers == null ? layer : layers.get(i);
+                RenderType quadQueryLayer = renderLayer;
+                if (unfiltered) quadQueryLayer = null;
+                else if (layers == null) quadQueryLayer = resolveQueryLayer(bakeModel, modelState, modelData, renderLayer);
 
                 // 模型声明的半透明层也要用于分流，保留树叶和伪装方块的显式覆盖。
                 RenderType bakeLayer = quadQueryLayer == RenderType.translucent() && !copycatState
                         && !ModelFactory.isLeafBlockState(state) ? quadQueryLayer : renderLayer;
                 var consumer = bakeLayer == RenderType.translucent() ? this.translucentVC : this.opaqueVC;
-                for (Direction direction : new Direction[] { Direction.DOWN, Direction.UP,
-                        Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, null }) {
+                for (Direction direction : QUAD_FACES) {
                     random.setSeed(42L);
                     var quads = bakeModel.getQuads(
                             modelState, direction, random, modelData, quadQueryLayer);

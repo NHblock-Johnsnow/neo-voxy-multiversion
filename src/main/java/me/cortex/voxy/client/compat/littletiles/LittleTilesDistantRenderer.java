@@ -67,6 +67,7 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
 
 /** LittleTiles 微方块快照的索引、异步烘焙和远景绘制。 */
 public final class LittleTilesDistantRenderer implements LodPipelineHooks.Renderer, LodPipelineHooks.TranslucentRenderer {
+    private static final Direction[] DIRECTIONS = Direction.values();
     private static final int BUCKET_SHIFT = 3;
     private static final int BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
     private static final int MAX_BAKES_IN_FLIGHT = 2;
@@ -415,7 +416,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             var random = RandomSource.create(42);
             var layers = model.getRenderTypes(state, random, modelData);
             for (RenderType layer : layers) if (layer == RenderType.translucent()) translucent = true;
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : DIRECTIONS) {
                 TextureAtlasSprite sprite = fallback;
                 for (RenderType layer : layers) {
                     random.setSeed(42);

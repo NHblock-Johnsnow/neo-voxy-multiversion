@@ -2405,13 +2405,6 @@ public class RenderDataFactory {
             me.cortex.voxy.commonImpl.PerfStats.quadBucketDropped.add(this.droppedQuads);
         }
 
-        //We only care if we have quads
-        if (this.occupancy != null && section.lvl == 0 /*only generate occupancy for lowest lod level*/ && this.quadCount != 0 && (flags&1) != 0) {
-            this.buildOccupancy();
-        }
-
-        // if the connecting type of the translucent block is the same AND the face is full, discard it
-        // this stops e.g. multiple layers of glass (and ocean) from having 3000 layers of quads etc
         if (this.quadCount == 0) {
             return BuiltSection.emptyWithChildren(section.key, section.getNonEmptyChildren());
         }
@@ -2424,33 +2417,43 @@ public class RenderDataFactory {
             throw new IllegalStateException();
         }
 
-        int[] offsets = new int[8];
-        var buff = new MemoryBuffer(this.quadCount * 8L);
-        long ptr = buff.address;
-        int coff = 0;
-        for (int buffer = 0; buffer < 8; buffer++) {// translucent, double sided quads, 6 faces
-            offsets[buffer] = coff;
-            int size = this.quadCounters[buffer];
-            UnsafeUtil.memcpy(this.quadBufferPtr + (buffer*(8*(1<<16))), ptr + coff*8L, (size* 8L));
-            coff += size;
+        if (this.occupancy != null && section.lvl == 0 && (flags & 1) != 0) {
+            this.buildOccupancy();
         }
 
         int aabb = 0;
         aabb |= this.minX;
         aabb |= this.minY<<5;
         aabb |= this.minZ<<10;
-        //Feel like a clown for missing the Math.max
         aabb |= Math.max(0,this.maxX-this.minX-1)<<15;
         aabb |= Math.max(0,this.maxY-this.minY-1)<<20;
         aabb |= Math.max(0,this.maxZ-this.minZ-1)<<25;
 
+        int[] offsets = new int[8];
+        var buff = new MemoryBuffer(this.quadCount * 8L);
         MemoryBuffer occupancy = null;
-        if (this.occupancy != null && !this.occupancy.isEmpty()) {
-            occupancy = new MemoryBuffer(this.occupancy.writeSize());
-            this.occupancy.write(occupancy.address, false);
-        }
+        try {
+            long ptr = buff.address;
+            int coff = 0;
+            for (int buffer = 0; buffer < 8; buffer++) {// translucent, double sided quads, 6 faces
+                offsets[buffer] = coff;
+                int size = this.quadCounters[buffer];
+                if (size == 0) continue;
+                UnsafeUtil.memcpy(this.quadBufferPtr + buffer * (8 << 16), ptr + coff * 8L, size * 8L);
+                coff += size;
+            }
 
-        return new BuiltSection(section.key, section.getNonEmptyChildren(), aabb, buff, offsets, occupancy);
+            if (this.occupancy != null && !this.occupancy.isEmpty()) {
+                occupancy = new MemoryBuffer(this.occupancy.writeSize());
+                this.occupancy.write(occupancy.address, false);
+            }
+
+            return new BuiltSection(section.key, section.getNonEmptyChildren(), aabb, buff, offsets, occupancy);
+        } catch (RuntimeException | Error failure) {
+            buff.free();
+            if (occupancy != null) occupancy.free();
+            throw failure;
+        }
     }
 
     /** 释放固定四边形缓冲；调用后实例不可再次生成网格。 */

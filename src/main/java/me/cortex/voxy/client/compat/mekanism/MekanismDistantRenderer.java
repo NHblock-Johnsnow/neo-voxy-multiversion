@@ -83,6 +83,7 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
  * 后台线程仅做平移合批与多级 LOD 生成，保持极低性能开销。
  */
 public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer {
+    private static final Direction[] DIRECTIONS = Direction.values();
     private static final int BUCKET_SHIFT = 3, BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
     private static final int MAX_BAKES_IN_FLIGHT = 2;
     private static final double CANDIDATE_PADDING = 64.0;
@@ -595,7 +596,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         BakedModel model = mc.getBlockRenderer().getBlockModel(state);
         var random = RandomSource.create(42);
         for (RenderType layer : model.getRenderTypes(state, random, ModelData.EMPTY)) {
-            for (Direction dir : Direction.values()) {
+            for (Direction dir : DIRECTIONS) {
                 random.setSeed(42);
                 emitQuads(mc, state, model.getQuads(state, dir, random, ModelData.EMPTY, layer), acc);
             }
@@ -609,7 +610,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         if (item == Items.AIR || mc.getItemRenderer() == null) return;
         BakedModel model = mc.getItemRenderer().getModel(new ItemStack(item), null, null, 0);
         var random = RandomSource.create(42);
-        for (Direction dir : Direction.values()) {
+        for (Direction dir : DIRECTIONS) {
             random.setSeed(42);
             emitQuads(mc, null, model.getQuads(null, dir, random, ModelData.EMPTY, null), acc);
         }
