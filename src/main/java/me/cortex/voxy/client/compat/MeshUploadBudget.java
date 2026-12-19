@@ -1,33 +1,125 @@
 package me.cortex.voxy.client.compat;
 
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.common.NeoForge;
 
-/** 每个联动保留首次上传，额外上传共享当刻剩余额度。 */
-public final class MeshUploadBudget {
-    private static ClientTickEvent.Post tick;
-    private static boolean extraUsed;
-    private static int uploads;
-    private static long bytes;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
-    private MeshUploadBudget() {}
+/** 客户端刻末轮转上传。每个联动最多两个在途结果，推迟时保持原队列顺序。 */
+public final class MeshUploadBudget<T> {
+    private static final int MAX_UPLOADS = 4, PER_SOURCE = 2;
+    private static final long LIMIT = 4L << 20;
+    private static final MeshUploadBudget<?>[] SLOTS = new MeshUploadBudget<?>[3];
+    private static int count, cursor, uploads, deferred;
+    private static long bytes, peak;
 
-    public static boolean allow(ClientTickEvent.Post event, int completed) {
-        if (event != tick) {
-            tick = event;
-            extraUsed = false;
-            uploads = 0;
-            bytes = 0;
+    private final ConcurrentLinkedQueue<T> queue;
+    private final ToLongFunction<T> prepare;
+    private final Consumer<T> upload;
+    private final Runnable schedule;
+    private final Predicate<T> dropInvalid = this::dropBehindHead;
+    private boolean active;
+    private T waiting;
+    private int age;
+
+    public MeshUploadBudget(ConcurrentLinkedQueue<T> queue, ToLongFunction<T> prepare,
+                            Consumer<T> upload, Runnable schedule) {
+        this.queue = queue;
+        this.prepare = prepare;
+        this.upload = upload;
+        this.schedule = schedule;
+        if (count == 0) {
+            NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, ClientTickEvent.Post.class, MeshUploadBudget::flush);
         }
-        return completed == 0 || (!extraUsed && bytes < (4L << 20));
+        SLOTS[count++] = this;
     }
 
-    public static void record(int completed, long size) {
-        if (completed != 0) extraUsed = true;
-        uploads++;
-        bytes += size;
+    public void ready() {
+        this.active = true;
+    }
+
+    public void reset() {
+        this.active = false;
+        this.waiting = null;
+        this.age = 0;
+    }
+
+    private static void flush(ClientTickEvent.Post event) {
+        uploads = deferred = 0;
+        bytes = 0;
+        int first = cursor;
+        boolean any = false;
+        for (int i = 0; i < count; i++) {
+            int index = (cursor + i) % count;
+            var slot = SLOTS[index];
+            if (!slot.active) continue;
+            any = true;
+            if (slot.age >= 2 && slot.queue.peek() == slot.waiting) {
+                first = index;
+                break;
+            }
+        }
+        if (!any) return;
+        int next = -1;
+        for (int pass = 0; pass < PER_SOURCE; pass++) {
+            for (int i = 0; i < count; i++) {
+                int index = (first + i) % count;
+                var slot = SLOTS[index];
+                if (!slot.active || (pass != 0 && slot.waiting != null)) continue;
+                if (slot.drainOne() && next < 0) next = (index + 1) % count;
+            }
+        }
+        if (next >= 0) cursor = next;
+        peak = Math.max(peak, bytes);
+        for (int i = 0; i < count; i++) {
+            var slot = SLOTS[i];
+            if (!slot.active) continue;
+            slot.active = false;
+            slot.schedule.run();
+        }
+    }
+
+    private boolean drainOne() {
+        for (T result; (result = queue.peek()) != null; ) {
+            // 负数表示已清理的失效或失败结果，零字节模型仍需替换旧网格。
+            long size = prepare.applyAsLong(result);
+            if (size > 0 && uploads != 0 && (uploads >= MAX_UPLOADS || size > LIMIT - bytes)) {
+                age = waiting == result ? age + 1 : 1;
+                waiting = result;
+                // 队首推迟时仍清理后续过期结果，及时归还烘焙名额。
+                queue.removeIf(dropInvalid);
+                deferred++;
+                return false;
+            }
+            queue.poll();
+            waiting = null;
+            age = 0;
+            if (size < 0) continue;
+            if (size == 0) {
+                upload.accept(result);
+                continue;
+            }
+            bytes += size;
+            uploads++;
+            upload.accept(result);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean dropBehindHead(T result) {
+        if (result == waiting) return false;
+        long size = prepare.applyAsLong(result);
+        if (size > 0) deferred++;
+        return size < 0;
     }
 
     public static String debug() {
-        return " upload jobs/KiB " + uploads + "/" + (bytes >> 10);
+        return " upload jobs/KiB " + uploads + "/" + (bytes >> 10)
+                + " deferred " + deferred + " peak KiB " + (peak >> 10);
     }
 }

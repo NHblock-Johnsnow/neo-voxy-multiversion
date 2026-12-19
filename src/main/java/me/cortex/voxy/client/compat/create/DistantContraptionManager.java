@@ -700,7 +700,7 @@ public final class DistantContraptionManager {
     //Rebuilds a few dormant snapshots per tick, nearest first, while there is budget for them. Same
     //pacing as the restore path for the same reason: baking uploads a buffer.
     private static void bakeDormant(double camX, double camY, double camZ, double maxDist, int allowance) {
-        if (allowance <= 0) return;
+        if (allowance <= 0 || nearby.isEmpty()) return;
         var level = Minecraft.getInstance().level;
         long generation = snapshotGeneration;
         long budget = (long) VoxyConfig.CONFIG.distantContraptionGpuBudgetMiB * 1024L * 1024L;

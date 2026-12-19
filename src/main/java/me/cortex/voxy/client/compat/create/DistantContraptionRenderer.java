@@ -109,7 +109,6 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
 
     @Override
     public void render(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
-        pipeline.setupAndBindOpaque(viewport);
         this.renderCommon(pipeline, viewport, viewport.MVP, viewport.cameraX, viewport.cameraY, viewport.cameraZ, depthFunc);
     }
 
@@ -128,6 +127,7 @@ public final class DistantContraptionRenderer implements LodPipelineHooks.Render
         if (mc.level == null) {
             return;
         }
+        pipeline.setupAndBindOpaque(viewport);
         var dimension = mc.level.dimension().location();
         double maxDist = cfg.createRenderDistance(cfg.distantContraptionMaxChunks);
         double maxDistSq = maxDist * maxDist;

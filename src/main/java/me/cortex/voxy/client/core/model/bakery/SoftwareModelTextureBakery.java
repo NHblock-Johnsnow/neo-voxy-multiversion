@@ -207,6 +207,10 @@ public class SoftwareModelTextureBakery {
                 RenderType quadQueryLayer = copycatState && !copycatsPlusModel
                         ? null : resolveQueryLayer(bakeModel, modelState, modelData, renderLayer);
 
+                // 模型声明的半透明层也要用于分流，保留树叶和伪装方块的显式覆盖。
+                RenderType bakeLayer = quadQueryLayer == RenderType.translucent() && !copycatState
+                        && !ModelFactory.isLeafBlockState(state) ? quadQueryLayer : renderLayer;
+                var consumer = bakeLayer == RenderType.translucent() ? this.translucentVC : this.opaqueVC;
                 for (Direction direction : new Direction[] { Direction.DOWN, Direction.UP,
                         Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, null }) {
                     random.setSeed(42L);
@@ -228,8 +232,7 @@ public class SoftwareModelTextureBakery {
                             }
                         }
 
-                        (renderLayer == RenderType.translucent() ? this.translucentVC : this.opaqueVC)
-                                .quad(quad, forceSolidLeaves, renderLayer, modelState, domumModel);
+                        consumer.quad(quad, forceSolidLeaves, bakeLayer, modelState, domumModel);
                     }
                 }
             }

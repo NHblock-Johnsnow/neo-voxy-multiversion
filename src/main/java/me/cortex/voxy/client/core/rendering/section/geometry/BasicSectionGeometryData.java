@@ -142,17 +142,13 @@ public class BasicSectionGeometryData implements IGeometryData {
                 }
                 if (Capabilities.INSTANCE.getFreeDedicatedGpuMemory() - gpuMemory <= releaseSize) {
                     Logger.info("Attempting to wait for gpu memory to release");
-                    long start = System.currentTimeMillis();
-
-                    long TIMEOUT = 400;
-
-                    while (System.currentTimeMillis() - start < TIMEOUT) {//Wait up to 2.5 seconds for memory to release
-                        glFinish();
-                        if (Capabilities.INSTANCE.getFreeDedicatedGpuMemory() - gpuMemory > releaseSize) break;
-                    }
-                    if (Capabilities.INSTANCE.getFreeDedicatedGpuMemory() - gpuMemory <= releaseSize) {
-                        Logger.warn("Failed to wait for gpu memory to be freed, this could indicate an issue with the driver");
-                    }
+                    // 删除指令已经完成，只等驱动刷新显存统计。
+                    long deadline = System.nanoTime() + 400_000_000L;
+                    do {
+                        java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+                        if (Capabilities.INSTANCE.getFreeDedicatedGpuMemory() - gpuMemory > releaseSize) return;
+                    } while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline);
+                    Logger.warn("Failed to wait for gpu memory to be freed, this could indicate an issue with the driver");
                 }
             }
         }

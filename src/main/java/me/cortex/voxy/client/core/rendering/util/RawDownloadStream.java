@@ -3,7 +3,6 @@ package me.cortex.voxy.client.core.rendering.util;
 
 import me.cortex.voxy.client.core.gl.GlFence;
 import me.cortex.voxy.client.core.gl.GlPersistentMappedBuffer;
-import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.AllocationArena;
 
 import java.util.ArrayDeque;
@@ -11,7 +10,6 @@ import java.util.ArrayList;
 import java.util.Deque;
 
 import static org.lwjgl.opengl.ARBMapBufferRange.GL_MAP_READ_BIT;
-import static org.lwjgl.opengl.GL11.glFinish;
 import static org.lwjgl.opengl.GL44.GL_MAP_COHERENT_BIT;
 
 //Special download stream which allows access to the download buffer directly
@@ -22,6 +20,7 @@ public class RawDownloadStream {
     private record DownloadFrame(GlFence fence, DownloadFragment[] fragments) {}
 
     private final GlPersistentMappedBuffer downloadBuffer;
+    private boolean closing;
     private final AllocationArena allocationArena = new AllocationArena();
     private final ArrayList<DownloadFragment> frameFragments = new ArrayList<>();
     private final Deque<DownloadFrame> frames = new ArrayDeque<>();
@@ -32,17 +31,16 @@ public class RawDownloadStream {
     }
 
     public int download(int size, IDownloadCompletedCallback callback) {
+        if (this.closing) throw new IllegalStateException("Raw download stream closed");
+        if (size <= 0 || size > this.downloadBuffer.size()) throw new IllegalArgumentException("Invalid download size");
         int allocation = (int) this.allocationArena.alloc(size);
-        if (allocation == AllocationArena.SIZE_LIMIT) {
-            Logger.warn("Raw download stream full, preemptively committing, this could cause bad things to happen");
-            //Hit the download limit, attempt to free
-            glFinish();
+        if (allocation == AllocationArena.SIZE_LIMIT) this.submit();
+        while (allocation == AllocationArena.SIZE_LIMIT && !this.frames.isEmpty()) {
+            this.frames.peekFirst().fence.await();
             this.tick();
             allocation = (int) this.allocationArena.alloc(size);
-            if (allocation == AllocationArena.SIZE_LIMIT) {
-                throw new IllegalStateException("Unable free enough memory for raw download stream");
-            }
         }
+        if (allocation == AllocationArena.SIZE_LIMIT) throw new IllegalStateException("Raw download buffer full");
         this.frameFragments.add(new DownloadFragment(allocation, callback));
         return allocation;
     }
@@ -66,12 +64,14 @@ public class RawDownloadStream {
                 break;
             }
             var frame = this.frames.poll();
-            for (var fragment : frame.fragments) {
-                long addr = this.downloadBuffer.addr() + fragment.allocation;
-                fragment.callback.accept(addr);
-                this.allocationArena.free(fragment.allocation);
+            try {
+                for (var fragment : frame.fragments) {
+                    fragment.callback.accept(this.downloadBuffer.addr() + fragment.allocation);
+                }
+            } finally {
+                for (var fragment : frame.fragments) this.allocationArena.free(fragment.allocation);
+                frame.fence.free();
             }
-            frame.fence.free();
         }
     }
 
@@ -80,18 +80,15 @@ public class RawDownloadStream {
     }
 
     public void free() {
-        glFinish();
-        this.tick();
-        GlFence fence = new GlFence();
-        while (!fence.signaled()) {
-            glFinish();
+        this.closing = true;
+        this.submit();
+        if (!this.frames.isEmpty()) this.frames.peekLast().fence.await();
+        try {
+            this.tick();
+        } finally {
+            // 回调失败时其余帧也已完成，可直接销毁整块映射。
+            while (!this.frames.isEmpty()) this.frames.pop().fence.free();
+            this.downloadBuffer.free();
         }
-        fence.free();
-        this.tick();
-        if (this.frames.size() != 0) {
-            throw new IllegalStateException();
-        }
-        this.frames.forEach(a->a.fence.free());
-        this.downloadBuffer.free();
     }
 }

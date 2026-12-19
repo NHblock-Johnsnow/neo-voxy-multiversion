@@ -132,7 +132,6 @@ public class VoxyRenderSystem {
 
             // 等待 GPU 完成上一阶段，确保旧资源已经不再被使用。
             glFinish();
-            glFinish();
 
             this.properties = RenderProperties.getRenderProperties();
             var backendFactory = getRenderBackendFactory();

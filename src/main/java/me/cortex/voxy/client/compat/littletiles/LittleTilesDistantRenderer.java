@@ -70,13 +70,17 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private static final int BUCKET_SHIFT = 3;
     private static final int BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
     private static final int MAX_BAKES_IN_FLIGHT = 2;
-    private static final int MAX_UPLOADS_PER_TICK = 2;
     private static final int MAX_BAKE_CHECKS_PER_TICK = 32;
     private static final double CANDIDATE_PADDING = 58.0;
     private static volatile LittleTilesDistantRenderer active;
 
     private final ConcurrentLinkedQueue<Update> updates = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<BakeResult> completedBakes = new ConcurrentLinkedQueue<>();
+    private final MeshUploadBudget<BakeResult> uploads = new MeshUploadBudget<>(
+            completedBakes, this::prepareUpload, this::upload, this::schedulePending);
+    private volatile int worldGeneration;
+    private boolean bakingEnabled;
+    private double uploadRadiusSq;
     private final Long2ObjectOpenHashMap<Entry> sections = new Long2ObjectOpenHashMap<>();
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet deletedSections = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
     private final Long2ObjectOpenHashMap<LongLinkedOpenHashSet> spatialBuckets = new Long2ObjectOpenHashMap<>();
@@ -102,11 +106,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private int lastBucketX = Integer.MIN_VALUE, lastBucketZ = Integer.MIN_VALUE;
     private int lastRefreshX = Integer.MIN_VALUE, lastRefreshY = Integer.MIN_VALUE, lastRefreshZ = Integer.MIN_VALUE;
     private boolean pressure;
-    private net.minecraft.world.phys.Vec3 candidateCenter;
+    private volatile net.minecraft.world.phys.Vec3 candidateCenter;
     private double lastCandidateDistance = -1;
     private int lastCandidateRadius = -1;
-    private int worldGeneration;
-    private int bakesInFlight;
     private boolean candidatesDirty = true;
 
     public LittleTilesDistantRenderer() {
@@ -134,13 +136,13 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         var mc = Minecraft.getInstance();
         if (mc.level == null) {
             cancelBaseline();
-            discardCompletedBakes();
+            pauseBakes();
             return;
         }
         var engine = WorldIdentifier.ofEngineNullable(mc.level);
         if (engine == null || !engine.isLive()) {
             cancelBaseline();
-            discardCompletedBakes();
+            pauseBakes();
             return;
         }
         if (this.storage != engine.storage || this.level != mc.level) {
@@ -154,7 +156,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         double maxDistance = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantLittleTilesMaxChunks);
         double prefetchDistanceSq = (maxDistance + CANDIDATE_PADDING) * (maxDistance + CANDIDATE_PADDING);
         boolean enabled = VoxyConfig.CONFIG.isRenderingEnabled() && VoxyConfig.CONFIG.distantLittleTiles;
-        if (enabled) {
+        if (enabled && (!sections.isEmpty() || !candidates.isEmpty())) {
             refreshCandidates(camera, maxDistance, prefetchDistanceSq);
             // 局部更新和在途任务沿用候选集中心，避免相机折返时漏掉边缘区段。
             camera = candidateCenter;
@@ -163,11 +165,19 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         }
         drainBaseline(256 - drainUpdates(this.baseline == null ? 256 : 192, camera, prefetchDistanceSq), camera, prefetchDistanceSq);
         if (!enabled) {
-            discardCompletedBakes();
+            pauseBakes();
             return;
         }
-        uploadCompleted(event, camera.x, camera.y, camera.z, prefetchDistanceSq);
-        scheduleBakes(camera.x, camera.y, camera.z, prefetchDistanceSq);
+        bakingEnabled = true;
+        uploadRadiusSq = prefetchDistanceSq;
+        if (completedBakes.isEmpty()) schedulePending();
+        else uploads.ready();
+    }
+
+    private void schedulePending() {
+        if (bakeQueue.isEmpty() && retries.isEmpty()) return;
+        var center = candidateCenter;
+        scheduleBakes(center.x, center.y, center.z, uploadRadiusSq);
     }
 
     private void bindStorage(me.cortex.voxy.common.world.WorldEngine engine, ClientLevel level) {
@@ -176,8 +186,8 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             boolean sameLevel = this.level == level;
             var carried = new HashMap<Long, LittleTilesCompat.SectionSnapshot>();
             if (sameLevel) {
-                for (var entry : this.sections.entrySet()) {
-                    carried.put(entry.getKey(), entry.getValue().snapshot);
+                for (var entry : this.sections.long2ObjectEntrySet()) {
+                    carried.put(entry.getLongKey(), entry.getValue().snapshot);
                 }
                 // 已消费的删除也要迁移，不能让新存储的旧快照复活。
                 for (long key : this.deletedSections) {
@@ -260,10 +270,10 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
 
     private void renderMeshes(AbstractRenderPipeline pipeline,
                               Viewport<?> viewport, int depthFunc, boolean translucent) {
-        if (this.sections.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled()
+        if (this.residentMeshes.isEmpty() || this.candidates.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled()
                 || !VoxyConfig.CONFIG.distantLittleTiles) return;
         var mc = Minecraft.getInstance();
-        if (mc.level == null) return;
+        if (mc.level == null || mc.level != this.level) return;
         if (translucent) pipeline.setupAndBindTranslucent(viewport);
         else pipeline.setupAndBindOpaque(viewport);
 
@@ -498,7 +508,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             this.bakeQueue.add(this.retries.pollFirst());
             remaining--;
         }
-        while (remaining-- > 0 && this.bakesInFlight < MAX_BAKES_IN_FLIGHT && !this.bakeQueue.isEmpty()) {
+        while (remaining-- > 0 && this.baking.size() < MAX_BAKES_IN_FLIGHT && !this.bakeQueue.isEmpty()) {
             Entry entry = this.bakeQueue.removeFirst();
             this.queued.remove(entry);
             long key = LittleTilesStore.key(entry.snapshot.sx(), entry.snapshot.sy(), entry.snapshot.sz());
@@ -514,10 +524,16 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             }
             int generation = this.worldGeneration;
             var snapshot = entry.snapshot;
+            int revision = entry.revision;
             this.baking.add(key);
-            this.bakesInFlight++;
             try {
                 this.bakeExecutor.execute(() -> {
+                    var center = candidateCenter;
+                    if (generation != worldGeneration || revision != entry.revision
+                            || distanceSq(snapshot, center.x, center.y, center.z) > maxDistanceSq) {
+                        completedBakes.add(new BakeResult(key, generation, null, null));
+                        return;
+                    }
                     CpuMeshes mesh = null;
                     try {
                         mesh = bake(snapshot, materials);
@@ -528,58 +544,72 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 });
             } catch (java.util.concurrent.RejectedExecutionException e) {
                 this.baking.remove(key);
-                this.bakesInFlight--;
                 retryBake(key, entry);
                 Logger.error("Scheduling LittleTiles LOD bake", e);
             }
         }
     }
 
-    private void uploadCompleted(ClientTickEvent.Post event, double cameraX, double cameraY, double cameraZ, double maxDistanceSq) {
-        int uploaded = 0;
-        BakeResult result;
-        while (uploaded < MAX_UPLOADS_PER_TICK && MeshUploadBudget.allow(event, uploaded) && (result = this.completedBakes.poll()) != null) {
-            this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
-            this.baking.remove(result.key);
-            Entry entry = this.sections.get(result.key);
-            if (result.generation != this.worldGeneration || entry == null || entry.snapshot != result.snapshot
-                    || distanceSq(result.snapshot, cameraX, cameraY, cameraZ) > maxDistanceSq) {
-                if (result.mesh != null) result.mesh.free();
-                if (entry != null && !entry.bakeComplete && this.queued.add(entry)) this.bakeQueue.add(entry);
-                continue;
-            }
-            if (result.mesh == null) {
-                retryBake(result.key, entry);
-                continue;
-            }
-            MeshUploadBudget.record(uploaded, (result.mesh.opaque == null ? 0L : result.mesh.opaque.byteSize())
-                    + (result.mesh.translucent == null ? 0L : result.mesh.translucent.byteSize()));
-            DistantMesh opaque = null, translucent = null;
-            try {
-                opaque = DistantMeshBuilder.uploadStatic(result.mesh.opaque);
-                translucent = DistantMeshBuilder.upload(result.mesh.translucent);
-                entry.closeMeshes();
-                entry.opaqueMesh = opaque;
-                entry.translucentMesh = translucent;
-                entry.bakeComplete = true;
-                if (entry.hasMesh()) this.residentMeshes.add(entry);
-                else this.residentMeshes.remove(entry);
-            } catch (Throwable t) {
-                if (opaque != null) opaque.free();
-                if (translucent != null) translucent.free();
-                retryBake(result.key, entry);
-                Logger.error("Uploading LittleTiles LOD mesh", t);
-            } finally {
-                result.mesh.free();
-            }
-            uploaded++;
+    private long prepareUpload(BakeResult r) {
+        Entry entry = sections.get(r.key);
+        var mc = Minecraft.getInstance();
+        var center = mc.gameRenderer.getMainCamera().getPosition();
+        boolean nearby = entry != null && mc.level == level && VoxyConfig.CONFIG.isRenderingEnabled()
+                && VoxyConfig.CONFIG.distantLittleTiles && distanceSq(entry.snapshot, center.x, center.y, center.z) <= uploadRadiusSq;
+        if (!nearby || r.generation != worldGeneration || entry.snapshot != r.snapshot) {
+            baking.remove(r.key);
+            if (r.mesh != null) r.mesh.free();
+            if (nearby && !entry.bakeComplete && queued.add(entry)) bakeQueue.add(entry);
+            return -1;
+        }
+        if (r.mesh == null) {
+            baking.remove(r.key);
+            retryBake(r.key, entry);
+            return -1;
+        }
+        return (r.mesh.opaque == null ? 0L : r.mesh.opaque.byteSize())
+                + (r.mesh.translucent == null ? 0L : r.mesh.translucent.byteSize());
+    }
+
+    private void upload(BakeResult result) {
+        baking.remove(result.key);
+        Entry entry = sections.get(result.key);
+        DistantMesh opaque = null, translucent = null;
+        try {
+            opaque = DistantMeshBuilder.uploadStatic(result.mesh.opaque);
+            translucent = DistantMeshBuilder.upload(result.mesh.translucent);
+            entry.closeMeshes();
+            entry.opaqueMesh = opaque;
+            entry.translucentMesh = translucent;
+            entry.bakeComplete = true;
+            if (entry.hasMesh()) this.residentMeshes.add(entry);
+            else this.residentMeshes.remove(entry);
+        } catch (Throwable t) {
+            if (opaque != null) opaque.free();
+            if (translucent != null) translucent.free();
+            retryBake(result.key, entry);
+            Logger.error("Uploading LittleTiles LOD mesh", t);
+        } finally {
+            result.mesh.free();
         }
     }
 
+    private void pauseBakes() {
+        if (bakingEnabled) {
+            bakingEnabled = false;
+            worldGeneration++;
+            candidatesDirty = true;
+            bakeQueue.clear();
+            retries.clear();
+            queued.clear();
+        }
+        discardCompletedBakes();
+    }
+
     private void discardCompletedBakes() {
+        uploads.reset();
         BakeResult result;
         while ((result = this.completedBakes.poll()) != null) {
-            this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
             this.baking.remove(result.key);
             if (result.mesh != null) result.mesh.free();
             this.candidatesDirty = true;
@@ -673,6 +703,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             if (old != null) {
                 this.sections.remove(key);
                 removeFromSpatialIndex(key, old);
+                old.revision++;
                 old.closeMeshes();
                 this.residentMeshes.remove(old);
             }
@@ -691,10 +722,11 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 nativeCandidates.offer(entry, snapshot.sx(), snapshot.sz());
             }
         } else {
+            entry.revision++;
             entry.snapshot = snapshot;
             entry.bakeComplete = false;
         }
-        if (near && !this.baking.contains(key) && this.queued.add(entry)) this.bakeQueue.add(entry);
+        if (near && !candidatesDirty && !this.baking.contains(key) && this.queued.add(entry)) this.bakeQueue.add(entry);
     }
 
     private void startBaseline(me.cortex.voxy.common.world.WorldEngine engine) {
@@ -738,9 +770,11 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             if (translucent != null) translucent.free();
         }
     }
+    // 取消的任务只归还在途名额，空快照不会触发失败重试。
     private record BakeResult(long key, int generation, LittleTilesCompat.SectionSnapshot snapshot,
                               CpuMeshes mesh) {}
     private static final class Entry {
+        volatile int revision;
         LittleTilesCompat.SectionSnapshot snapshot;
         DistantMesh opaqueMesh;
         DistantMesh translucentMesh;

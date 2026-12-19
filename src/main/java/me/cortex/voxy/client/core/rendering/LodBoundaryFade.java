@@ -38,8 +38,8 @@ public final class LodBoundaryFade {
         int inset = config.lodBoundaryInset;
         int buffer = config.lodBoundaryBuffer;
         var camera = minecraft.gameRenderer.getMainCamera();
-        boolean submerged = camera.getFluidInCamera() != FogType.NONE;
-        boolean detachedCamera = minecraft.player != null
+        boolean submerged = enabled && camera.getFluidInCamera() != FogType.NONE;
+        boolean detachedCamera = enabled && !submerged && minecraft.player != null
                 && camera.getPosition().distanceToSqr(minecraft.player.position()) > 64.0;
 
         if (renderDistance == cachedRenderDistance

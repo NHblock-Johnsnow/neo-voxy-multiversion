@@ -21,26 +21,28 @@ public class WorldVoxilizedSectionMipper {
         return ((y<<2)|(z<<1)|x) + 4*4*4 + 8*8*8 + 16*16*16;
     }
 
-    private static void resolveSurfaceCarriers(long[] data, long[] raw, int base, int size) {
-        int offset = base - 4096;
+    private static boolean resolveSurfaceCarriers(long[] data, long[] raw, int base, int size) {
         int layer = size * size;
-        System.arraycopy(data, base, raw, offset, layer * size);
-        for (int y = 0; y < size; y++) {
-            for (int z = 0; z < size; z++) {
-                for (int x = 0; x < size; x++) {
-                    int index = base + y * layer + z * size + x;
-                    int source = index - 4096;
-                    long current = raw[source];
-                    // 底边 carrier 留给下一层继续选择，不能在未知支撑处提前丢标记。
-                    if (y == 0 && Mapper.isSurfaceCarrier(current)) continue;
-                    int mask = SurfaceVoxelResolver.CURRENT_KNOWN
-                            | (y == 0 ? 0 : SurfaceVoxelResolver.BELOW_KNOWN)
-                            | (y + 1 == size ? 0 : SurfaceVoxelResolver.ABOVE_KNOWN);
-                    data[index] = SurfaceVoxelResolver.resolve(y == 0 ? 0 : raw[source - layer], current,
-                            y + 1 == size ? 0 : raw[source + layer], mask);
-                }
+        int end = base + layer * size;
+        // 底层支撑未知，保留标记。没有待解析表层时跳过备份和还原。
+        int index = base + layer;
+        while (index < end && !Mapper.isSurfaceCarrier(data[index])) index++;
+        if (index == end) return false;
+
+        System.arraycopy(data, base, raw, base - 4096, end - base);
+        // 从上向下读取原始支撑，连续标记不能互相支撑。
+        for (int i = end - 1; i >= index; i--) {
+            long carrier = data[i];
+            if (!Mapper.isSurfaceCarrier(carrier)) continue;
+            long below = data[i - layer];
+            if (SurfaceVoxelResolver.isSupport(below)) {
+                data[i - layer] = Mapper.applySurfaceCarrier(below, carrier);
+                data[i] = Mapper.clearSurfaceCarrier(carrier);
+            } else {
+                data[i] = Mapper.restoreSurfaceCarrier(carrier);
             }
         }
+        return true;
     }
 
     public static void mipSection(VoxelizedSection section, Mapper mapper) {
@@ -62,7 +64,7 @@ public class WorldVoxilizedSectionMipper {
                 break;
             q = (q+iMSK1)&MSK;
         }
-        resolveSurfaceCarriers(data, raw, 16*16*16, 8);
+        boolean changed1 = resolveSurfaceCarriers(data, raw, 16*16*16, 8);
 
         //Mip L2
         i = 0;
@@ -77,7 +79,7 @@ public class WorldVoxilizedSectionMipper {
                 }
             }
         }
-        resolveSurfaceCarriers(data, raw, 16*16*16 + 8*8*8, 4);
+        boolean changed2 = resolveSurfaceCarriers(data, raw, 16*16*16 + 8*8*8, 4);
 
         //Mip L3
         i = 0;
@@ -92,7 +94,7 @@ public class WorldVoxilizedSectionMipper {
                 }
             }
         }
-        resolveSurfaceCarriers(data, raw, 16*16*16 + 8*8*8 + 4*4*4, 2);
+        boolean changed3 = resolveSurfaceCarriers(data, raw, 16*16*16 + 8*8*8 + 4*4*4, 2);
 
         //Mip L4
         data[16*16*16 + 8*8*8 + 4*4*4 + 2*2*2] =
@@ -101,6 +103,8 @@ public class WorldVoxilizedSectionMipper {
                         data[J(0, 1, 0)], data[J(1, 1, 0)], data[J(0, 1, 1)], data[J(1, 1, 1)],
                         mapper);
         // 持久化各级未解析原值；上面的临时视图仅用于保留原有局部 mip 高度规则。
-        System.arraycopy(raw, 0, data, 4096, raw.length);
+        if (changed1) System.arraycopy(raw, 0, data, 4096, 512);
+        if (changed2) System.arraycopy(raw, 512, data, 4608, 64);
+        if (changed3) System.arraycopy(raw, 576, data, 4672, 8);
     }
 }

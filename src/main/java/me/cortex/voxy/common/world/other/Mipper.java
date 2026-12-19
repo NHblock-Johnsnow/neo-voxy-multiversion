@@ -258,11 +258,7 @@ public final class Mipper {
                             && scratch.stateUniqueIndex[0] >= 0
                             && scratch.stateUniqueIndex[1] >= 0
                             && scratch.stateUniqueIndex[2] >= 0
-                            && scratch.stateUniqueIndex[3] >= 0
-                            && scratch.stateUniqueIndex[4] < 0
-                            && scratch.stateUniqueIndex[5] < 0
-                            && scratch.stateUniqueIndex[6] < 0
-                            && scratch.stateUniqueIndex[7] < 0;
+                            && scratch.stateUniqueIndex[3] >= 0;
                     long selectedState = withLight(states[selected], downsampleLight(blockLight, skyLight));
                     if (flatSurfaceTie) return Mapper.makeSurfaceCarrier(selectedState);
                     // 平票时保留屋顶和薄墙；仅下半层平面使用表层下移修正。

@@ -11,6 +11,7 @@ public class GlFence extends TrackedObject {
 
     public GlFence() {
         this.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (this.fence == 0) throw new IllegalStateException("GPU fence creation failed");
     }
 
     private static final long SCRATCH = MemoryUtil.nmemCalloc(1,4);
@@ -27,6 +28,14 @@ public class GlFence extends TrackedObject {
             }
         }
         return this.signaled;
+    }
+
+    public void await() {
+        while (!this.signaled) {
+            int status = glClientWaitSync(this.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100_000_000L);
+            if (status == GL_WAIT_FAILED) throw new IllegalStateException("GPU fence wait failed");
+            this.signaled = status != GL_TIMEOUT_EXPIRED;
+        }
     }
 
     @Override

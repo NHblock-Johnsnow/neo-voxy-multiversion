@@ -84,7 +84,6 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
 
     @Override
     public void render(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
-        pipeline.setupAndBindOpaque(viewport);
         //renderCommon only reads viewProjection (copies via transform.set), never mutates it
         this.renderCommon(pipeline, viewport, viewport.MVP,
                 viewport.cameraX, viewport.cameraY, viewport.cameraZ, depthFunc);
@@ -106,6 +105,7 @@ public final class DistantTrainRenderer implements LodPipelineHooks.Renderer {
             return;
         }
 
+        pipeline.setupAndBindOpaque(viewport);
         var dimension = mc.level.dimension().location();
         double maxDist = cfg.createRenderDistance(cfg.distantTrainMaxChunks);
         double maxDistSq = maxDist * maxDist;

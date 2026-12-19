@@ -1,6 +1,5 @@
 package me.cortex.voxy.client.core.model.bakery;
 
-import net.caffeinemc.mods.sodium.api.util.ColorMixer;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
@@ -215,17 +214,21 @@ public class SoftwareRasterizer {
     }
 
 
-    private static int doBlending(int scr, int dst) {
-        int srcAlpha = (scr>>>24)&0xFF;
-        if (srcAlpha == 0) {
-            return dst;
+    private static int doBlending(int back, int front) {
+        int a = front >>> 24;
+        if (a == 0) return back;
+        if (a == 255 || (back >>> 24) == 0) return front;
+
+        // 直通 Alpha，背景只贡献前景透过的部分。
+        int fg = a * 255;
+        int bg = (back >>> 24) * (255 - a);
+        int total = fg + bg;
+        int result = ((total + 127) / 255) << 24;
+        for (int shift = 0; shift < 24; shift += 8) {
+            int sum = ((front >>> shift) & 255) * fg + ((back >>> shift) & 255) * bg;
+            result |= ((sum + total / 2) / total) << shift;
         }
-        int dstAlpha = (dst>>>24)&0xFF;
-        scr &= ~(0xFF<<24);
-        dst &= ~(0xFF<<24);
-        int blendAlpha = Math.min(0xFF,srcAlpha+((dstAlpha*(255-srcAlpha))>>8));
-        int blend = ColorMixer.mix(dst, scr, dstAlpha);
-        return blend|(blendAlpha<<24);
+        return result;
     }
 
     // 使用与 UV 一致的重心权重；同色 quad 走常量快路径。

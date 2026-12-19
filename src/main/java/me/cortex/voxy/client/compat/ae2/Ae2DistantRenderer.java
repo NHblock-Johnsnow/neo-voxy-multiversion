@@ -62,7 +62,7 @@ import static org.lwjgl.opengl.GL30C.glBindVertexArray;
  */
 public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private static final int BUCKET_SHIFT = 3, BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
-    private static final int MAX_BAKES_IN_FLIGHT = 2, MAX_UPLOADS_PER_TICK = 2, MAX_RUN_LENGTH = 4;
+    private static final int MAX_BAKES_IN_FLIGHT = 2, MAX_RUN_LENGTH = 4;
     private static final double CANDIDATE_PADDING = 58.0;
     private static final float[] SHADE_BY_DIR = {0.5f, 1.0f, 0.8f, 0.8f, 0.6f, 0.6f};
     private static final Direction[] PART_SEARCH_DIRS = {
@@ -72,6 +72,11 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
 
     private final ConcurrentLinkedQueue<Update> updates = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<BakeResult> completedBakes = new ConcurrentLinkedQueue<>();
+    private final MeshUploadBudget<BakeResult> uploads = new MeshUploadBudget<>(
+            completedBakes, this::prepareUpload, this::upload, this::schedulePending);
+    private volatile int worldGeneration;
+    private boolean bakingEnabled;
+    private double uploadRadiusSq;
     private final Long2ObjectOpenHashMap<Entry> sections = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<LongLinkedOpenHashSet> spatialBuckets = new Long2ObjectOpenHashMap<>();
     private final ReferenceLinkedOpenHashSet<Entry> candidates = new ReferenceLinkedOpenHashSet<>();
@@ -100,9 +105,9 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private int lastBucketX = Integer.MIN_VALUE, lastBucketZ = Integer.MIN_VALUE;
     private int lastRefreshX = Integer.MIN_VALUE, lastRefreshY = Integer.MIN_VALUE, lastRefreshZ = Integer.MIN_VALUE;
     private boolean pressure;
-    private net.minecraft.world.phys.Vec3 candidateCenter;
+    private volatile net.minecraft.world.phys.Vec3 candidateCenter;
     private double lastCandidateDistance = -1;
-    private int lastCandidateRadius = -1, worldGeneration;
+    private int lastCandidateRadius = -1;
 
     public Ae2DistantRenderer() {
         Arrays.fill(this.bakerGrid, (short) -1);
@@ -120,7 +125,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         WorldEngine engine = mc.level == null ? null : WorldIdentifier.ofEngineNullable(mc.level);
         if (engine == null || !engine.isLive()) {
             cancelBaseline();
-            discardCompletedBakes();
+            pauseBakes();
             return;
         }
         if (this.storage != engine.storage || this.level != mc.level) bindStorage(engine, mc.level);
@@ -134,7 +139,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantAe2CablesMaxChunks);
         double prefetchSq = (maxDist + CANDIDATE_PADDING) * (maxDist + CANDIDATE_PADDING);
         boolean enabled = VoxyConfig.CONFIG.isRenderingEnabled() && VoxyConfig.CONFIG.distantAe2Cables;
-        if (enabled) {
+        if (enabled && (!sections.isEmpty() || !candidates.isEmpty())) {
             refreshCandidates(cam, maxDist, prefetchSq);
             // 局部更新和在途任务沿用候选集中心，避免相机折返时漏掉边缘区段。
             cam = candidateCenter;
@@ -142,10 +147,18 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             candidatesDirty = true;
         }
         drainBaseline(256 - drainUpdates(this.baseline == null ? 256 : 192, cam, prefetchSq), cam, prefetchSq);
-        if (!enabled) { discardCompletedBakes(); return; }
+        if (!enabled) { pauseBakes(); return; }
         bakeTick++;
-        uploadCompleted(event, cam.x, cam.y, cam.z, prefetchSq);
-        scheduleBakes(cam.x, cam.y, cam.z, prefetchSq);
+        bakingEnabled = true;
+        uploadRadiusSq = prefetchSq;
+        if (completedBakes.isEmpty()) schedulePending();
+        else uploads.ready();
+    }
+
+    private void schedulePending() {
+        if (bakeQueue.isEmpty()) return;
+        var center = candidateCenter;
+        scheduleBakes(center.x, center.y, center.z, uploadRadiusSq);
     }
 
     private void bindStorage(WorldEngine engine, ClientLevel level) {
@@ -202,7 +215,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
 
     @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
-        if (this.sections.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantAe2Cables) return;
+        if (this.residentMeshes.isEmpty() || this.candidates.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantAe2Cables) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != this.level) return;
         pipeline.setupAndBindOpaque(viewport);
@@ -286,6 +299,7 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             if (removed != null) {
                 var set = this.spatialBuckets.get(bucketKey(s.sx(), s.sz()));
                 if (set != null && set.remove(key) && set.isEmpty()) this.spatialBuckets.remove(bucketKey(s.sx(), s.sz()));
+                removed.revision++;
                 removed.closeMesh();
                 this.residentMeshes.remove(removed);
                 this.bakeQueue.remove(removed);
@@ -305,10 +319,11 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             }
         } else {
             existing.failures = 0;
+            existing.revision++;
             existing.snapshot = s;
             existing.baked = false;
         }
-        if (near) this.bakeQueue.add(existing);
+        if (near && !candidatesDirty && !this.baking.contains(key)) this.bakeQueue.add(existing);
     }
 
     private void refreshCandidates(net.minecraft.world.phys.Vec3 center, double maxDist, double prefetchSq) {
@@ -369,8 +384,15 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
             SpriteVisual[] parts = resolveParts(snap.partPalette());
             SpriteVisual[] cables = resolveCables(snap, whiteUv);
             int gen = this.worldGeneration;
+            int revision = entry.revision;
             this.baking.add(key);
             this.bakeExecutor.execute(() -> {
+                var center = candidateCenter;
+                if (gen != worldGeneration || revision != entry.revision
+                        || distanceSq(snap, center.x, center.y, center.z) > prefetchSq) {
+                    completedBakes.add(new BakeResult(key, gen, null, false, null));
+                    return;
+                }
                 DistantMeshBuilder.CpuMesh mesh = null;
                 boolean failed = true;
                 try {
@@ -385,40 +407,43 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         }
     }
 
-    private void uploadCompleted(ClientTickEvent.Post event, double cx, double cy, double cz, double prefetchSq) {
-        int uploads = 0;
-        for (BakeResult r; uploads < MAX_UPLOADS_PER_TICK && MeshUploadBudget.allow(event, uploads) && (r = this.completedBakes.poll()) != null; ) {
-            this.baking.remove(r.key);
-            Entry entry = this.sections.get(r.key);
-            boolean nearby = entry != null && distanceSq(entry.snapshot, cx, cy, cz) <= prefetchSq;
-            if (!nearby || r.generation != this.worldGeneration || entry.snapshot != r.snapshot) {
-                if (r.mesh != null) r.mesh.free();
-                // 旧任务占用期间，新快照可能已出队。
-                if (nearby) this.bakeQueue.add(entry);
-                continue;
-            }
-            // 空模型可正常提交，异常保留旧网格并延迟重试。
-            if (r.failed) {
-                retry(entry);
-                continue;
-            }
-            MeshUploadBudget.record(uploads, r.mesh == null ? 0 : r.mesh.byteSize());
-            DistantMesh replacement;
-            try {
-                replacement = DistantMeshBuilder.uploadStatic(r.mesh);
-            } catch (RuntimeException error) {
-                Logger.error("Uploading AE2 LOD section", error);
-                retry(entry);
-                continue;
-            }
-            entry.closeMesh();
-            entry.failures = 0;
-            entry.mesh = replacement;
-            entry.baked = true;
-            if (entry.mesh != null) this.residentMeshes.add(entry);
-            else this.residentMeshes.remove(entry);
-            uploads++;
+    private long prepareUpload(BakeResult r) {
+        Entry entry = sections.get(r.key);
+        var mc = Minecraft.getInstance();
+        var center = mc.gameRenderer.getMainCamera().getPosition();
+        boolean nearby = entry != null && mc.level == level && VoxyConfig.CONFIG.isRenderingEnabled()
+                && VoxyConfig.CONFIG.distantAe2Cables && distanceSq(entry.snapshot, center.x, center.y, center.z) <= uploadRadiusSq;
+        if (!nearby || r.generation != worldGeneration || entry.snapshot != r.snapshot) {
+            baking.remove(r.key);
+            if (r.mesh != null) r.mesh.free();
+            if (nearby && !entry.baked) bakeQueue.add(entry);
+            return -1;
         }
+        if (r.failed) {
+            baking.remove(r.key);
+            retry(entry);
+            return -1;
+        }
+        return r.mesh == null ? 0 : r.mesh.byteSize();
+    }
+
+    private void upload(BakeResult r) {
+        baking.remove(r.key);
+        Entry entry = sections.get(r.key);
+        DistantMesh replacement;
+        try {
+            replacement = DistantMeshBuilder.uploadStatic(r.mesh);
+        } catch (RuntimeException error) {
+            Logger.error("Uploading AE2 LOD section", error);
+            retry(entry);
+            return;
+        }
+        entry.closeMesh();
+        entry.failures = 0;
+        entry.mesh = replacement;
+        entry.baked = true;
+        if (entry.mesh != null) this.residentMeshes.add(entry);
+        else this.residentMeshes.remove(entry);
     }
 
     private void retry(Entry entry) {
@@ -427,7 +452,18 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
         bakeQueue.add(entry);
     }
 
+    private void pauseBakes() {
+        if (bakingEnabled) {
+            bakingEnabled = false;
+            worldGeneration++;
+            candidatesDirty = true;
+            bakeQueue.clear();
+        }
+        discardCompletedBakes();
+    }
+
     private void discardCompletedBakes() {
+        uploads.reset();
         this.candidatesDirty = true;
         for (BakeResult r; (r = this.completedBakes.poll()) != null; ) {
             this.baking.remove(r.key);
@@ -852,9 +888,11 @@ public final class Ae2DistantRenderer implements LodPipelineHooks.Renderer {
     private record Update(SectionStorage storage, Ae2Compat.SectionSnapshot snapshot) {}
     private record FacadeVisual(float[] uvs, int[] tints) {}
     private record SpriteVisual(float u0, float v0, float u1, float v1, int tintRgb) {}
+    // 取消的任务只归还在途名额，空快照不会触发失败重试。
     private record BakeResult(long key, int generation, Ae2Compat.SectionSnapshot snapshot, boolean failed, DistantMeshBuilder.CpuMesh mesh) {}
 
     private static final class Entry {
+        volatile int revision;
         Ae2Compat.SectionSnapshot snapshot;
         DistantMesh mesh;
         int failures;

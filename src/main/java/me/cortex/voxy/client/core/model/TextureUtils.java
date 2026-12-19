@@ -239,6 +239,25 @@ public class TextureUtils {
     }
 
 
+    static int mipTranslucent(int a, int b, int c, int d) {
+        if (a == b && a == c && a == d) return a;
+        int wa = a >>> 24, wb = b >>> 24, wc = c >>> 24, wd = d >>> 24;
+        int sum = wa + wb + wc + wd;
+        if (sum == 0) return a;
+        // 按覆盖率混合线性颜色，透明像素不改变玻璃色调。
+        return ColorSRGB.linearToSrgb(
+                weightedChannel(a, b, c, d, 0, sum),
+                weightedChannel(a, b, c, d, 8, sum),
+                weightedChannel(a, b, c, d, 16, sum), (sum + 2) / 4);
+    }
+
+    private static float weightedChannel(int a, int b, int c, int d, int shift, int sum) {
+        return (ColorSRGB.srgbToLinear((a >>> shift) & 255) * (a >>> 24)
+                + ColorSRGB.srgbToLinear((b >>> shift) & 255) * (b >>> 24)
+                + ColorSRGB.srgbToLinear((c >>> shift) & 255) * (c >>> 24)
+                + ColorSRGB.srgbToLinear((d >>> shift) & 255) * (d >>> 24)) / sum;
+    }
+
     public static int mipColours(boolean darkend, int C00, int C01, int C10, int C11) {
         darkend = !darkend;//Invert to make it easier
         float r = 0.0f;

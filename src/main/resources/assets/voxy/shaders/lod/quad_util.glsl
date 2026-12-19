@@ -247,6 +247,15 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     #else
     quad.quadSizeAddin = fluidShape ? vec2(1.0) : faceSize.yw + quadSize - 1;
     #endif
+    #ifdef TRANSLUCENT
+    // 轴序为 Y、Z、X。背向相机的整面收缩为一点，跳过光栅化。
+    if ((model.flagsA & (1u << 15u)) != 0u) {
+        vec3 delta = cameraSubPos.yzx - quad.basePoint.yzx;
+        if ((delta[quad.axis] > 0.0) != ((face & 1u) != 0u)) {
+            quad.quadSizeAddin = vec2(0.0);
+        }
+    }
+    #endif
     quad.uvCorner = faceSize.xz;
 }
 

@@ -91,7 +91,10 @@ public class MipGen {
     }
 
     public static void putTextures(boolean darkened, ColourDepthTextureData[] textures, MemoryBuffer into) {
+        putTextures(darkened, textures, into, false);
+    }
 
+    static void putTextures(boolean darkened, ColourDepthTextureData[] textures, MemoryBuffer into, boolean translucent) {
         // as in, using the depth/stencil info, check if pixel was written to, if so, use that pixel when blending, else dont
 
         final long addr = into.address;
@@ -149,7 +152,8 @@ public class MipGen {
                             C11 = clearTintMask(C11);
                         }
                         MemoryUtil.memPutInt(dAddr + ((dBx + px) + (dBy + py) * (long) dWidth) * 4L,
-                                TextureUtils.mipColours(darkened, C00, C01, C10, C11));
+                                translucent ? TextureUtils.mipTranslucent(C00, C01, C10, C11)
+                                        : TextureUtils.mipColours(darkened, C00, C01, C10, C11));
                     }
                 }
             }

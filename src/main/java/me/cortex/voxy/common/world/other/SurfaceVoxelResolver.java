@@ -20,7 +20,7 @@ public final class SurfaceVoxelResolver {
         return current;
     }
 
-    private static boolean isSupport(long voxel) {
+    public static boolean isSupport(long voxel) {
         return !Mapper.isAir(voxel) && !Mapper.isSurfaceCarrier(voxel);
     }
 }

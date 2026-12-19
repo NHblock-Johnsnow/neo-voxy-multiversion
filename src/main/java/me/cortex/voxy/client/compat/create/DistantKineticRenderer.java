@@ -33,9 +33,10 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     @net.neoforged.bus.api.SubscribeEvent
     public void onClientTick(net.neoforged.neoforge.client.event.ClientTickEvent.Post event) {
         long t = me.cortex.voxy.commonImpl.VoxyProfile.begin();
-        KineticSnapshots.tick(Minecraft.getInstance());
+        var mc = Minecraft.getInstance();
+        KineticSnapshots.tick(mc);
         if (KineticSnapshots.sections().isEmpty()) nativeCandidates.clear();
-        SectionReingestQueue.tick(Minecraft.getInstance());
+        SectionReingestQueue.tick(mc);
         me.cortex.voxy.commonImpl.VoxyProfile.end("tick/kineticSnapshots", t);
     }
 
@@ -81,7 +82,6 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
 
     @Override
     public void render(me.cortex.voxy.client.core.AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
-        pipeline.setupAndBindOpaque(viewport);
         this.renderCommon(pipeline, viewport, viewport.MVP, viewport.cameraX, viewport.cameraY, viewport.cameraZ, depthFunc);
     }
 
@@ -101,6 +101,7 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
             return;
         }
 
+        pipeline.setupAndBindOpaque(viewport);
         double reach = Math.max(0, mc.options.getEffectiveRenderDistance() * 16.0 - 14.0);
         double reachSq = reach * reach;
         double maxDist = cfg.createRenderDistance(cfg.distantKineticMaxChunks);

@@ -74,11 +74,11 @@ public class ModelFactory {
             boolean framedBlocks,
             boolean createTrack,
             boolean conservativeComplexModel,
-            boolean completeComplexBlock) {
-        public ModelEntry(ColourDepthTextureData[] textures, int fluidBlockStateId, int fluidKind, int tintingColour, boolean framedBlocks, boolean createTrack, boolean conservativeComplexModel, boolean completeComplexBlock) {
+            boolean completeComplexBlock, boolean translucent) {
+        public ModelEntry(ColourDepthTextureData[] textures, int fluidBlockStateId, int fluidKind, int tintingColour, boolean framedBlocks, boolean createTrack, boolean conservativeComplexModel, boolean completeComplexBlock, boolean translucent) {
             this(textures[0], textures[1], textures[2], textures[3], textures[4], textures[5],
                     fluidBlockStateId, fluidKind, tintingColour,
-                    framedBlocks, createTrack, conservativeComplexModel, completeComplexBlock);
+                    framedBlocks, createTrack, conservativeComplexModel, completeComplexBlock, translucent);
         }
     }
 
@@ -565,7 +565,7 @@ public class ModelFactory {
             entry = new ModelEntry(textureData, clientFluidStateId, fluidKind, isBiomeColourDependent||colourProvider==null?-1:captureColourConstant(colourProvider, colourState, DEFAULT_BIOME)|0xFF000000,
                     me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.isFramedState(blockState),
                     isCreateTrack(blockState),
-                    conservativeComplexModel, completeComplexBlock);
+                    conservativeComplexModel, completeComplexBlock, layer == RenderType.translucent());
             int possibleDuplicate = this.modelTexture2id.getInt(entry);
             if (possibleDuplicate != -1) {//Duplicate found
                 this.idMappings[blockId] = possibleDuplicate;
@@ -678,6 +678,7 @@ public class ModelFactory {
         metadata |= cullsSame?32:0;
 
         boolean fullyOpaque = true;
+        boolean closedTranslucent = layer == RenderType.translucent() && !isFluid && !needsDoubleSidedQuads;
 
 
         for (int face = 5; face != -1; face--) {//In reverse order to make indexing into the metadata long easier
@@ -690,6 +691,7 @@ public class ModelFactory {
                 MemoryUtil.memPutInt(faceUploadPtr, -1);
 
                 fullyOpaque = false;
+                closedTranslucent = false;
                 continue;
             }
             var faceSize = TextureUtils.computeBounds(textureData[face], checkMode);
@@ -703,6 +705,9 @@ public class ModelFactory {
             }
 
 
+            // 六面均为完整外表面才剔除背面，保留玻璃板和镂空模型。
+            closedTranslucent &= faceCoversFullBlock && offset <= 1.0f / 64.0f
+                    && writeCount == MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE;
             metadata |= faceCoversFullBlock?2:0;
 
             boolean occludesFace = true;
@@ -814,6 +819,7 @@ public class ModelFactory {
         modelFlags |= isFluid ? 1 << 12 : 0;
         modelFlags |= entry.framedBlocks ? 1 << 13 : 0;
         modelFlags |= entry.createTrack ? 1 << 14 : 0;
+        modelFlags |= closedTranslucent ? 1 << 15 : 0;
 
         //modelFlags |= blockRenderLayer == RenderLayer.getSolid()?0:1;// should discard alpha
         MemoryUtil.memPutInt(uploadPtr, modelFlags); uploadPtr += 4;
@@ -856,7 +862,7 @@ public class ModelFactory {
 
 
 
-        MipGen.putTextures(darkenedTinting, textureData, uploadResult.texture);
+        MipGen.putTextures(darkenedTinting, textureData, uploadResult.texture, layer == RenderType.translucent() && !isFluid);
 
 
         //Set the mapping at the very end
