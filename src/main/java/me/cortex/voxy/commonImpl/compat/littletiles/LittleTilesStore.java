@@ -136,8 +136,9 @@ public final class LittleTilesStore {
             var materials = new ArrayList<LittleTilesCompat.Material>(list.size());
             for (int i = 0; i < list.size(); i++) {
                 var tag = list.getCompound(i);
-                var state = BlockState.CODEC.parse(NbtOps.INSTANCE, tag.get("state")).result().orElse(null);
-                if (state == null) return null;
+                if (!tag.contains("state")) return null;
+                var state = BlockState.CODEC.parse(NbtOps.INSTANCE, tag.get("state")).result()
+                        .orElse(net.minecraft.world.level.block.Blocks.WHITE_CONCRETE.defaultBlockState());
                 materials.add(new LittleTilesCompat.Material(state, tag.getInt("color")));
             }
             var data = legacy ? legacy(in, bytes[0], materials.size()) : readBoxes(in, materials.size());

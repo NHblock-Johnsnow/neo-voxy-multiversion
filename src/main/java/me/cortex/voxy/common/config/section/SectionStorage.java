@@ -48,4 +48,8 @@ public abstract class SectionStorage implements IMappingStorage, IStoredSectionP
     public void deleteAux(String table, long key) {}
 
     public void forEachAux(String table, StorageBackend.AuxEntryConsumer consumer) {}
+
+    public void forEachAuxKey(String table, java.util.function.LongConsumer consumer) {
+        this.forEachAux(table, (key, value) -> consumer.accept(key));
+    }
 }

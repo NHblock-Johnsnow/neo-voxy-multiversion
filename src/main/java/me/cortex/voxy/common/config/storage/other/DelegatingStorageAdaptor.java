@@ -53,6 +53,9 @@ public class DelegatingStorageAdaptor extends StorageBackend {
     public void forEachAux(String table, AuxEntryConsumer consumer) {this.delegate.forEachAux(table, consumer);}
 
     @Override
+    public void forEachAuxKey(String table, LongConsumer consumer) {this.delegate.forEachAuxKey(table, consumer);}
+
+    @Override
     public void putIdMapping(int id, ByteBuffer data) {
         this.delegate.putIdMapping(id, data);
     }

@@ -129,6 +129,13 @@ public class FragmentedStorageBackendAdaptor extends StorageBackend {
     }
 
     @Override
+    public void forEachAuxKey(String table, LongConsumer consumer) {
+        for (var backend : this.backends) {
+            backend.forEachAuxKey(table, consumer);
+        }
+    }
+
+    @Override
     public void putIdMapping(int id, ByteBuffer data) {
         //Replicate the mappings over all the dbs to mean the chance of recovery in case of corruption is 30x
         for (var backend : this.backends) {

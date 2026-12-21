@@ -88,6 +88,7 @@ public final class NativeDepthProtection {
     public static final class Batch {
         private final java.nio.FloatBuffer boxes = org.lwjgl.BufferUtils.createFloatBuffer(64 * 8);
         private final float[] projection = new float[16];
+        private final int[] holderRows = new int[256];
         private final FrustumIntersection frustum = new FrustumIntersection();
         private double camX, camY, camZ, startSq, reach;
         private double ox, oy, oz;
@@ -133,14 +134,50 @@ public final class NativeDepthProtection {
         }
 
         public void holders(long[] bits) {
-            for (int i = 0; i < bits.length; i++) {
-                // 同一行相邻的线缆或微方块共用一个包围盒。
+            if (bits == null || bits.length != 64) return;
+            boolean any = false;
+            for (int i = 0; i < 64; i++) {
                 long word = bits[i];
-                while (word != 0) {
-                    int start = Long.numberOfTrailingZeros(word);
-                    int length = Math.min(16 - (start & 15), Long.numberOfTrailingZeros(~(word >>> start)));
-                    model((i << 6) + start, length * .5, .5, .5, length * .5, .5, .5);
-                    word &= ~(((1L << length) - 1) << start);
+                int rowBase = i << 2;
+                int r0 = (int) (word & 0xFFFFL);
+                int r1 = (int) ((word >>> 16) & 0xFFFFL);
+                int r2 = (int) ((word >>> 32) & 0xFFFFL);
+                int r3 = (int) (word >>> 48);
+                holderRows[rowBase] = r0;
+                holderRows[rowBase + 1] = r1;
+                holderRows[rowBase + 2] = r2;
+                holderRows[rowBase + 3] = r3;
+                if (word != 0L) any = true;
+            }
+            if (!any) return;
+            for (int y = 0; y < 16; y++) {
+                int yBase = y << 4;
+                for (int z = 0; z < 16; z++) {
+                    int rowIdx = yBase | z;
+                    int mask;
+                    while ((mask = holderRows[rowIdx]) != 0) {
+                        int x = Integer.numberOfTrailingZeros(mask);
+                        int w = Integer.numberOfTrailingZeros(~(mask >>> x));
+                        int run = ((1 << w) - 1) << x;
+                        int d = 1;
+                        while (z + d < 16 && (holderRows[yBase | (z + d)] & run) == run) d++;
+                        int h = 1;
+                        outer:
+                        while (y + h < 16) {
+                            int nyBase = (y + h) << 4;
+                            for (int dz = 0; dz < d; dz++) {
+                                if ((holderRows[nyBase | (z + dz)] & run) != run) break outer;
+                            }
+                            h++;
+                        }
+                        for (int dy = 0; dy < h; dy++) {
+                            int cyBase = (y + dy) << 4;
+                            for (int dz = 0; dz < d; dz++) {
+                                holderRows[cyBase | (z + dz)] &= ~run;
+                            }
+                        }
+                        model((y << 8) | (z << 4) | x, w * .5, h * .5, d * .5, w * .5, h * .5, d * .5);
+                    }
                 }
             }
         }

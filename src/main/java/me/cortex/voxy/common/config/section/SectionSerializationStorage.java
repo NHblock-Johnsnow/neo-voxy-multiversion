@@ -69,6 +69,11 @@ public class SectionSerializationStorage extends SectionStorage {
     }
 
     @Override
+    public void forEachAuxKey(String table, LongConsumer consumer) {
+        this.backend.forEachAuxKey(table, consumer);
+    }
+
+    @Override
     public void saveSection(WorldSection section) {
         var saveData = SaveLoadSystem3.serialize(section);
         this.backend.setSectionData(section.key, saveData);

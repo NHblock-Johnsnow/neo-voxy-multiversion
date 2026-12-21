@@ -119,6 +119,17 @@ public final class LittleTilesCompat {
         return section != null && section.maybeHas(LittleTilesCompat::isLittleTilesState);
     }
 
+    public static long[] scanSectionHolders(LevelChunkSection section) {
+        if (section == null || section.hasOnlyAir() || !hasTiles(section)) return null;
+        long[] bits = null;
+        for (int i = 0; i < 4096; i++) {
+            if (!isLittleTilesState(section.getBlockState(i & 15, i >>> 8, (i >>> 4) & 15))) continue;
+            if (bits == null) bits = new long[64];
+            bits[i >>> 6] |= 1L << (i & 63);
+        }
+        return bits;
+    }
+
     static void activate(SectionSnapshot snapshot) {
         if (!snapshot.empty()) ACTIVE_HOLDERS.set(snapshot.holders());
     }

@@ -69,6 +69,9 @@ public class ReadonlyCachingLayer extends StorageBackend {
     public void forEachAux(String table, AuxEntryConsumer consumer) {this.onMiss.forEachAux(table, consumer);}
 
     @Override
+    public void forEachAuxKey(String table, java.util.function.LongConsumer consumer) {this.onMiss.forEachAuxKey(table, consumer);}
+
+    @Override
     public void putIdMapping(int id, ByteBuffer data) {
         this.cache.putIdMapping(id, data);
     }

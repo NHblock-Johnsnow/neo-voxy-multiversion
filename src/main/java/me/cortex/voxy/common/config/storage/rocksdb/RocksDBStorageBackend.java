@@ -235,6 +235,47 @@ public class RocksDBStorageBackend extends StorageBackend {
         }
     }
 
+    @Override
+    public void forEachAuxKey(String table, LongConsumer consumer) {
+        RocksIterator iterator;
+        synchronized (this) {
+            this.requireOpen();
+            var handle = this.auxHandle(table, false);
+            if (handle == null) return;
+            iterator = this.db.newIterator(handle);
+            this.auxScans.add(iterator);
+        }
+        try {
+            synchronized (this) {
+                if (this.closed) return;
+                iterator.seekToFirst();
+            }
+            while (true) {
+                boolean hasKey;
+                long parsedKey = 0L;
+                synchronized (this) {
+                    if (this.closed) return;
+                    if (!iterator.isValid()) {
+                        iterator.status();
+                        return;
+                    }
+                    byte[] key = iterator.key();
+                    hasKey = key.length == 8;
+                    if (hasKey) parsedKey = bytesToLong(key);
+                    iterator.next();
+                }
+                // 仅读取 key，不跨 JNI 拷贝 value，且在锁外回调消费者。
+                if (hasKey) consumer.accept(parsedKey);
+            }
+        } catch (RocksDBException error) {
+            throw new RuntimeException("Reading aux keys for table " + table, error);
+        } finally {
+            synchronized (this) {
+                if (this.auxScans.remove(iterator)) iterator.close();
+            }
+        }
+    }
+
     private static byte[] longKey(long key) {
         return ByteBuffer.allocate(8).putLong(0, key).array();
     }
