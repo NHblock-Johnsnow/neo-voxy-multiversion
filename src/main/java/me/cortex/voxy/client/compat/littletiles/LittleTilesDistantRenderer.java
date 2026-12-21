@@ -416,8 +416,16 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                         && SectionHandoff.vanillaOwns(source.sx(), source.sy(), source.sz())) continue;
                 if (!mesh.prepareAt(viewport, ox, oy, oz)) continue;
                 if (!bound) {
-                    if (translucent) pipeline.setupAndBindTranslucent(viewport);
-                    else pipeline.setupAndBindOpaque(viewport);
+                    if (translucent) {
+                        glDisable(GL_CULL_FACE);
+                        glEnable(GL_BLEND);
+                        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                        pipeline.setupAndBindTranslucent(viewport);
+                    } else {
+                        glEnable(GL_CULL_FACE);
+                        glDisable(GL_BLEND);
+                        pipeline.setupAndBindOpaque(viewport);
+                    }
                     DistantShaders.forTiledPipeline(pipeline, translucent).bind();
                     DistantShaders.bindTextures();
                     prevGenericSsbo = glGetInteger(GL_SHADER_STORAGE_BUFFER_BINDING);
@@ -429,18 +437,17 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                     curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
                     glEnable(GL_DEPTH_TEST);
                     glDepthFunc(depthFunc);
-                    glDepthMask(!translucent);
-                    if (translucent) {
-                        glDisable(GL_CULL_FACE);
-                        glEnable(GL_BLEND);
-                        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                    } else {
-                        glEnable(GL_CULL_FACE);
-                        glDisable(GL_BLEND);
-                    }
+                    glDepthMask(true);
                     glEnable(GL_STENCIL_TEST);
-                    glStencilFunc(GL_ALWAYS, 3, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                    if (translucent) {
+                        // postOpaquePreTranslucent 已将原版不透明像素（stencil==0）的深度重置为 FAR，
+                        // 半透明通道必须严格遵守 bit0 模板契约，防止后方半透明 LOD 穿透原版实心几何。
+                        glStencilFunc(GL_EQUAL, 1, 0x1);
+                        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                    } else {
+                        glStencilFunc(GL_ALWAYS, 3, 0xFF);
+                        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                    }
                     bound = true;
                 }
                 pipeline.staticMeshes.submit(pipeline, viewport, mesh, curved);
