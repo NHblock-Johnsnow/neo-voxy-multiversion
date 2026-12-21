@@ -36,7 +36,6 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
         var mc = Minecraft.getInstance();
         KineticSnapshots.tick(mc);
         if (KineticSnapshots.sections().isEmpty()) nativeCandidates.clear();
-        SectionReingestQueue.tick(mc);
         me.cortex.voxy.commonImpl.VoxyProfile.end("tick/kineticSnapshots", t);
     }
 
@@ -54,7 +53,6 @@ public final class DistantKineticRenderer implements LodPipelineHooks.Renderer {
     public void onLogout(net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
         nativeCandidates.clear();
         KineticSnapshots.clearAll();
-        SectionReingestQueue.clear();
     }
 
     @Override

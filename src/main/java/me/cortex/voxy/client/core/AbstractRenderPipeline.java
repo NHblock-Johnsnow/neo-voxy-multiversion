@@ -405,6 +405,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         this.traversal.addDebug(debug);
         debug.add(staticMeshes.debug());
         debug.add(staticMeshes.memoryDebug() + MeshUploadBudget.debug());
+        me.cortex.voxy.client.compat.LodPipelineHooks.addDebug(debug);
         if (DistantMesh.rotorCalls > 0) {
             debug.add("Rotor instances/calls " + DistantMesh.rotorInstances
                     + "/" + DistantMesh.rotorCalls);

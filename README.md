@@ -54,7 +54,6 @@ Neo Voxy 由 **JohnSnow** 维护，基于 [NHblock714/voxy](https://github.com/N
 | [节气](https://www.curseforge.com/minecraft/mc-mods/ecliptic-seasons)<br>MC 1.21.1 + Ecliptic Seasons 0.15.0-rc-3-1 | ✅ | LOD季节积雪、结冰水体、季节模型与颜色 |
 | [模拟殖民地](https://www.curseforge.com/minecraft/mc-mods/domum-ornamentum)<br>MC 1.21.1 + Domum Ornamentum 1.0.236-snapshot | ✅ | LOD DO模型与材质 |
 | [框架方块](https://www.curseforge.com/minecraft/mc-mods/framedblocks)<br>MC 1.21.1 + FramedBlocks 10.6.1 | ✅ | LOD框架方块与伪装材质 |
-| [小方块](https://www.curseforge.com/minecraft/mc-mods/littletiles)<br>MC 1.21.1 + LittleTiles 1.6.0-pre226 | 🧪 | 仅测试功能，性能较差 |
 | [应用能源2](https://www.curseforge.com/minecraft/mc-mods/applied-energistics-2)<br>MC 1.21.1 + AE2 19.2.20 | ✅ | LOD全系列线缆、面板部件与伪装板 |
 | [通用机械](https://www.curseforge.com/minecraft/mc-mods/mekanism)<br>MC 1.21.1 + Mekanism 10.7.19.85 / MekMM 1.4.2 | ✅ | LOD风力发电机（含叶片旋转）、大型机器与Mekanism: More Machine兼容 |
 | [Voxy SeedGen](https://modrinth.com/mod/voxy-seedgen)<br>MC 1.21.1 / 1.20.1 / 26.1.2 + Voxy SeedGen 0.3.1 | ✅ | 基于世界种子的快速LOD远景地形生成兼容 |
@@ -82,3 +81,5 @@ Windows 单独构建：
 ## 许可证
 
 请查看各版本随附的许可证文件。
+
+1.21.1 客户端附属可通过 `SectionModelApi.register` 注册方块实体模型，在编辑后调用 `SectionModelApi.changed` 请求区段刷新。

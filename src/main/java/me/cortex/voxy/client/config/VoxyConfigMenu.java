@@ -39,7 +39,6 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
         boolean copycatsInstalled = ModList.get().isLoaded("copycats");
         boolean simulatedInstalled = ModList.get().isLoaded("simulated");
         boolean framedBlocksInstalled = ModList.get().isLoaded("framedblocks");
-        boolean littleTilesInstalled = ModList.get().isLoaded("littletiles");
         boolean domumInstalled = ModList.get().isLoaded("domum_ornamentum");
         boolean ae2Installed = ModList.get().isLoaded("ae2");
         boolean mekanismInstalled = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.ENABLED;
@@ -54,7 +53,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                 renderingPage(cfg, renderReload),
                 experimentalPage(cfg, renderReload),
                 compatibilityPage(cfg, renderReload, sableInstalled, createInstalled, powerGridInstalled,
-                        copycatsInstalled, simulatedInstalled, framedBlocksInstalled, littleTilesInstalled,
+                        copycatsInstalled, simulatedInstalled, framedBlocksInstalled,
                         domumInstalled, ae2Installed, mekanismInstalled, seasonsInstalled));
     }
 
@@ -407,7 +406,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                           boolean sableInstalled, boolean createInstalled,
                                           boolean powerGridInstalled, boolean copycatsInstalled,
                                           boolean simulatedInstalled, boolean framedBlocksInstalled,
-                                          boolean littleTilesInstalled, boolean domumInstalled,
+                                          boolean domumInstalled,
                                           boolean ae2Installed, boolean mekanismInstalled, boolean seasonsInstalled) {
         return new Page(Component.translatable("voxy.config.compat"),
                         new Group(Component.translatable("voxy.config.group.create"),
@@ -556,20 +555,6 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         .setFormatter(VoxyConfigMenu::formatCreateDistance)
                                         .setImpact(OptionImpact.LOW)
                         ).setEnablerInherit(s->framedBlocksInstalled),
-                        new Group(Component.translatable("voxy.config.group.littletiles"),
-                                new BoolOption(
-                                        "voxy:distant_littletiles",
-                                        Component.translatable("voxy.config.compat.distantLittleTiles"),
-                                        ()->cfg.distantLittleTiles, v->cfg.distantLittleTiles=v)
-                                        .setImpact(OptionImpact.MEDIUM),
-                                new IntOption(
-                                        "voxy:distant_littletiles_distance",
-                                        Component.translatable("voxy.config.compat.distantLittleTilesDistance"),
-                                        ()->cfg.distantLittleTilesMaxChunks, v->cfg.distantLittleTilesMaxChunks=v,
-                                        new Range(0, 192, 8))
-                                        .setFormatter(VoxyConfigMenu::formatCreateDistance)
-                                        .setImpact(OptionImpact.MEDIUM)
-                        ).setEnablerInherit(s->littleTilesInstalled),
                         new Group(Component.translatable("voxy.config.group.domum"),
                                 new BoolOption(
                                         "voxy:distant_domum",

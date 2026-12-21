@@ -201,14 +201,6 @@ public class VoxyNeoForgeConfig {
             .comment("Maximum FramedBlocks LOD distance in chunks. 0 follows Voxy's LOD radius.")
             .defineInRange("distantFramedBlocksMaxChunks", 0, 0, 192);
 
-    private static final ModConfigSpec.BooleanValue DISTANT_LITTLETILES = BUILDER
-            .comment("Render cached LittleTiles microblock meshes beyond vanilla view distance")
-            .define("distantLittleTiles", true);
-
-    private static final ModConfigSpec.IntValue DISTANT_LITTLETILES_MAX_CHUNKS = BUILDER
-            .comment("Maximum LittleTiles LOD distance in chunks. 0 follows Voxy's LOD radius.")
-            .defineInRange("distantLittleTilesMaxChunks", 0, 0, 192);
-
     private static final ModConfigSpec.BooleanValue DISTANT_DOMUM = BUILDER
             .comment("Render detailed Domum Ornamentum models in the LOD")
             .define("distantDomum", true);
@@ -283,8 +275,6 @@ public class VoxyNeoForgeConfig {
         VoxyConfig.CONFIG.distantSimulatedLaserMaxChunks = DISTANT_SIMULATED_LASER_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantFramedBlocks = DISTANT_FRAMED_BLOCKS.get();
         VoxyConfig.CONFIG.distantFramedBlocksMaxChunks = DISTANT_FRAMED_BLOCKS_MAX_CHUNKS.get();
-        VoxyConfig.CONFIG.distantLittleTiles = DISTANT_LITTLETILES.get();
-        VoxyConfig.CONFIG.distantLittleTilesMaxChunks = DISTANT_LITTLETILES_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantDomum = DISTANT_DOMUM.get();
         VoxyConfig.CONFIG.distantDomumMaxChunks = DISTANT_DOMUM_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantAe2Cables = DISTANT_AE2_CABLES.get();
@@ -342,8 +332,6 @@ public class VoxyNeoForgeConfig {
         DISTANT_SIMULATED_LASER_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantSimulatedLaserMaxChunks);
         DISTANT_FRAMED_BLOCKS.set(VoxyConfig.CONFIG.distantFramedBlocks);
         DISTANT_FRAMED_BLOCKS_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantFramedBlocksMaxChunks);
-        DISTANT_LITTLETILES.set(VoxyConfig.CONFIG.distantLittleTiles);
-        DISTANT_LITTLETILES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantLittleTilesMaxChunks);
         DISTANT_DOMUM.set(VoxyConfig.CONFIG.distantDomum);
         DISTANT_DOMUM_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantDomumMaxChunks);
         DISTANT_AE2_CABLES.set(VoxyConfig.CONFIG.distantAe2Cables);

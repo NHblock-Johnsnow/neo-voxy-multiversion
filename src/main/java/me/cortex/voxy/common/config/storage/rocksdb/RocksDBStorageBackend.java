@@ -198,6 +198,15 @@ public class RocksDBStorageBackend extends StorageBackend {
 
     @Override
     public void forEachAux(String table, AuxEntryConsumer consumer) {
+        scanAux(table, consumer, true);
+    }
+
+    @Override
+    public void forEachAuxKey(String table, java.util.function.LongConsumer consumer) {
+        scanAux(table, (key, ignored) -> consumer.accept(key), false);
+    }
+
+    private void scanAux(String table, AuxEntryConsumer consumer, boolean values) {
         RocksIterator iterator;
         synchronized (this) {
             this.requireOpen();
@@ -220,11 +229,11 @@ public class RocksDBStorageBackend extends StorageBackend {
                         return;
                     }
                     key = iterator.key();
-                    value = key.length == 8 ? iterator.value() : null;
+                    value = values && key.length == 8 ? iterator.value() : null;
                     iterator.next();
                 }
                 // 消费者可等待队列额度；不能在此期间阻塞实时 aux 读写。
-                if (value != null) consumer.accept(ByteBuffer.wrap(key).getLong(0), value);
+                if (key.length == 8) consumer.accept(ByteBuffer.wrap(key).getLong(0), value);
             }
         } catch (RocksDBException error) {
             throw new RuntimeException("Reading aux table " + table, error);

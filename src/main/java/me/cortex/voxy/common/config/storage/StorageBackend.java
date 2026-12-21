@@ -60,6 +60,10 @@ public abstract class StorageBackend implements IMappingStorage, IStoredSectionP
 
     public void deleteAux(String table, long key) {}
 
+    public void forEachAuxKey(String table, java.util.function.LongConsumer consumer) {
+        forEachAux(table, (key, data) -> consumer.accept(key));
+    }
+
     public void forEachAux(String table, AuxEntryConsumer consumer) {}
 
     public abstract void flush();

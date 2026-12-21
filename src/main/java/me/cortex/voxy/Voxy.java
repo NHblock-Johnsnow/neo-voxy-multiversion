@@ -11,7 +11,7 @@ import me.cortex.voxy.client.compat.create.DistantTrackRenderer;
 import me.cortex.voxy.client.compat.create.DistantTrainManager;
 import me.cortex.voxy.client.compat.create.DistantTrainRenderer;
 import me.cortex.voxy.client.compat.domum.DomumDistantRenderer;
-import me.cortex.voxy.client.compat.littletiles.LittleTilesDistantRenderer;
+import me.cortex.voxy.client.compat.create.SectionReingestQueue;
 import me.cortex.voxy.client.compat.powergrid.PowerGridWireRenderer;
 import me.cortex.voxy.client.compat.simulated.DistantLaserRenderer;
 import me.cortex.voxy.client.core.beacon.DistantBeaconRenderer;
@@ -85,6 +85,11 @@ public class Voxy {
 
         registerEclipticSeasons();
         registerCreateClientEvents();
+        // Re-ingest notifications are shared by optional integrations, not owned by Create.
+        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.client.event.ClientTickEvent.Post event) ->
+                SectionReingestQueue.tick(net.minecraft.client.Minecraft.getInstance()));
+        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) ->
+                SectionReingestQueue.clear());
         registerOptionalClientIntegrations();
         registerBeaconRenderer();
     }
@@ -129,13 +134,6 @@ public class Voxy {
 
     /** 注册不依赖 Create 的可选客户端联动。 */
     private static void registerOptionalClientIntegrations() {
-        if (ModList.get().isLoaded("littletiles")) {
-            var renderer = new LittleTilesDistantRenderer();
-            NeoForge.EVENT_BUS.register(renderer);
-            LodPipelineHooks.register(renderer);
-            LodPipelineHooks.registerTranslucent(renderer);
-        }
-
         if (ModList.get().isLoaded("domum_ornamentum")) {
             var renderer = new DomumDistantRenderer();
             NeoForge.EVENT_BUS.register(renderer);

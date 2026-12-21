@@ -56,7 +56,7 @@ void main() {
     #endif
     vec4 colour = texture(uAtlas, fUv);
     #ifdef TRANSLUCENT
-    //LittleTiles' per-tile alpha is vertex material data, independent of the atlas texel alpha.
+    //Per-model alpha is vertex material data, independent of the atlas texel alpha.
     //Fold it into sampledColour so both the plain path and shader-pack patches retain it.
     colour.a *= fColor.a;
     #endif
