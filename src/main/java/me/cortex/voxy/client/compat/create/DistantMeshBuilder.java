@@ -269,7 +269,10 @@ public final class DistantMeshBuilder {
 
     private void ensure(int bytes) {
         if (this.buffer.remaining() < bytes) {
-            this.buffer = MemoryUtil.memRealloc(this.buffer, Math.max(this.buffer.capacity() * 2, this.buffer.capacity() + bytes));
+            // 大型透明网格越过 1 GiB 后仍按比例扩容，避免整数溢出后逐顶点重分配。
+            long capacity = this.buffer.capacity();
+            long target = Math.max(capacity + bytes, capacity < 1L << 30 ? capacity * 2 : capacity + capacity / 2);
+            this.buffer = MemoryUtil.memRealloc(this.buffer, (int) Math.min(Integer.MAX_VALUE, target));
         }
     }
 
@@ -297,6 +300,17 @@ public final class DistantMeshBuilder {
         private CpuMesh(ByteBuffer buffer, int quadCount) {
             this.buffer = buffer;
             this.quadCount = quadCount;
+        }
+
+        /** 专用体素网格已完成降采样，沿用公共顶点布局。 */
+        public void setVoxelLevels(float[] grids, int[][] levels) {
+            this.lod = new DistantMeshLod(grids, null, levels);
+        }
+
+        public int[] copyVertices() {
+            int[] data = new int[buffer.remaining() / Integer.BYTES];
+            buffer.asIntBuffer().get(data);
+            return data;
         }
 
         public int byteSize() {

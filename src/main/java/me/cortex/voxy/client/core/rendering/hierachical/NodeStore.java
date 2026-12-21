@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core.rendering.hierachical;
 
 import me.cortex.voxy.common.util.HierarchicalBitSet;
+import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
 public final class NodeStore {
@@ -275,6 +276,10 @@ public final class NodeStore {
 
         short flags = 0;
         flags |= (short) (this.isNodeRequestInFlight(nodeId)?1:0);//1 bit
+        // 位 1 阻止空顶层反复请求细分，保留缺失网格的请求。
+        if (WorldEngine.getLevel(pos) == WorldEngine.MAX_LOD_LAYER && this.getNodeChildExistence(nodeId) == 0) {
+            flags |= 2;
+        }
         flags |= (short) ((this.getChildPtrCount(nodeId)-1)<<2);//3 bit
 
         boolean isEligibleForCleaning = false;

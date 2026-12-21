@@ -91,12 +91,12 @@ public final class Ae2Compat {
         return cableBusBlock != null && state.getBlock() == cableBusBlock;
     }
 
-    public static CapturedChunk capture(LevelChunk chunk) {
-        if (!ENABLED || chunk == null || reflectionFailed || chunk.getBlockEntities().isEmpty()) return null;
+    public static CapturedChunk capture(LevelChunk chunk, java.util.Collection<BlockEntity> entities) {
+        if (!ENABLED || chunk == null || reflectionFailed || entities.isEmpty()) return null;
         Map<Integer, SectionBuilder> grouped = null;
         try {
             Access a = null;
-            for (BlockEntity be : chunk.getBlockEntities().values()) {
+            for (BlockEntity be : entities) {
                 if (!isCableBusState(be.getBlockState())) continue;
                 if (a == null) a = access(be);
                 BlockPos pos = be.getBlockPos();

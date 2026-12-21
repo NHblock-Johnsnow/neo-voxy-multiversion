@@ -84,6 +84,9 @@ public class Voxy {
         NeoForge.EVENT_BUS.register(VoxyJoinMessage.INSTANCE);
 
         registerEclipticSeasons();
+        if (ModList.get().isLoaded("create") || ModList.get().isLoaded("littletiles")) {
+            NeoForge.EVENT_BUS.register(me.cortex.voxy.client.compat.create.SectionReingestQueue.class);
+        }
         registerCreateClientEvents();
         registerOptionalClientIntegrations();
         registerBeaconRenderer();

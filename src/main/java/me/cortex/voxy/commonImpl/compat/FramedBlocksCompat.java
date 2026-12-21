@@ -81,38 +81,32 @@ public final class FramedBlocksCompat {
             return;
         }
 
-        int minY = sectionY << 4;
-        int maxY = minY + 15;
-        try {
-            for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
-                if (!blockEntity.getClass().getName().startsWith(PACKAGE_PREFIX)) continue;
-                BlockPos pos = blockEntity.getBlockPos();
-                if (pos.getY() < minY || pos.getY() > maxY) continue;
+        for (BlockEntity blockEntity : ChunkBlockEntities.collect(chunk, section, sectionY,
+                FRAMED_STATE_PREDICATE, BlockEntity.class)) {
+            if (!blockEntity.getClass().getName().startsWith(PACKAGE_PREFIX)) continue;
+            BlockPos pos = blockEntity.getBlockPos();
+            try {
+                BlockState state = section.getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+                if (!isFramedState(state)) continue;
+                var level = blockEntity.getLevel();
+                if (level == null) continue;
 
-                try {
-                    BlockState state = section.getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-                    if (!isFramedState(state)) continue;
-                    var level = blockEntity.getLevel();
-                    if (level == null) continue;
+                CompoundTag updateTag = blockEntity.getUpdateTag(level.registryAccess()).copy();
+                // Position and type are supplied by the variant's BlockState when reconstructed.
+                // Keeping them in the key would create one model variant per world coordinate.
+                updateTag.remove("x");
+                updateTag.remove("y");
+                updateTag.remove("z");
+                updateTag.remove("id");
+                CompoundTag descriptor = new CompoundTag();
+                descriptor.put("block_entity", updateTag);
+                String key = NbtVariantKey.of(updateTag);
 
-                    CompoundTag updateTag = blockEntity.getUpdateTag(level.registryAccess()).copy();
-                    // Position and type are supplied by the variant's BlockState when reconstructed.
-                    // Keeping them in the key would create one model variant per world coordinate.
-                    updateTag.remove("x");
-                    updateTag.remove("y");
-                    updateTag.remove("z");
-                    updateTag.remove("id");
-                    CompoundTag descriptor = new CompoundTag();
-                    descriptor.put("block_entity", updateTag);
-                    String key = NbtVariantKey.of(updateTag);
-
-                    int mappedId = mapper.getIdForBlockStateVariant(state, VARIANT_TYPE, key, descriptor);
-                    descriptorsFor(mapper).putIfAbsent(mappedId, descriptor.copy());
-                    mappings.put((pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8), mappedId);
-                } catch (Throwable ignored) {
-                }
+                int mappedId = mapper.getIdForBlockStateVariant(state, VARIANT_TYPE, key, descriptor);
+                descriptorsFor(mapper).putIfAbsent(mappedId, descriptor.copy());
+                mappings.put((pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8), mappedId);
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
 
         mappings.active = mappings.touchedCount != 0;

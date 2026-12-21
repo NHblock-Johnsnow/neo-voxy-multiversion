@@ -92,6 +92,7 @@ public class SoftwareModelTextureBakery {
         int previousPackBuffer = glGetInteger(GL_PIXEL_PACK_BUFFER_BINDING);
         int previousRowLength = glGetInteger(GL_PACK_ROW_LENGTH);
         int previousImageHeight = glGetInteger(GL_PACK_IMAGE_HEIGHT);
+        int previousSkipImages = glGetInteger(org.lwjgl.opengl.GL12.GL_PACK_SKIP_IMAGES);
         int previousSkipRows = glGetInteger(GL_PACK_SKIP_ROWS);
         int previousSkipPixels = glGetInteger(GL_PACK_SKIP_PIXELS);
         int previousAlignment = glGetInteger(GL_PACK_ALIGNMENT);
@@ -103,30 +104,39 @@ public class SoftwareModelTextureBakery {
             glBindTexture(GL_TEXTURE_2D, glId);
             width = glGetTexLevelParameteri(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH);
             height = glGetTexLevelParameteri(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT);
-            pixels = new int[width * height];
+            if (width <= 0 || height <= 0) throw new IllegalStateException("Empty block atlas");
+            pixels = new int[Math.toIntExact((long) width * height)];
 
             // A pixel-pack buffer left bound redirects this readback into that buffer instead of the
             // Java array; stale row/skip state similarly corrupts the copied atlas.
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             glPixelStorei(GL_PACK_ROW_LENGTH, width);
             glPixelStorei(GL_PACK_IMAGE_HEIGHT, 0);
+            glPixelStorei(org.lwjgl.opengl.GL12.GL_PACK_SKIP_IMAGES, 0);
             glPixelStorei(GL_PACK_SKIP_ROWS, 0);
             glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            long byteSize = Math.multiplyExact((long) width, (long) height) * 4L;
-            long address = MemoryUtil.nmemAlloc(byteSize);
-            if (address == 0) {
-                throw new OutOfMemoryError("atlas readback buffer: " + byteSize + " bytes");
-            }
+            // 按完整行回读，复用同一块临时内存，采样仍使用连续数组。
+            long rowBytes = (long) width * Integer.BYTES;
+            int rows = Math.min(height, Math.max(1, (int) ((8L << 20) / rowBytes)));
+            int bytes = Math.toIntExact(rows * rowBytes);
+            long address = MemoryUtil.nmemAlloc(bytes);
+            if (address == 0) throw new OutOfMemoryError("Atlas readback: " + bytes);
             try {
-                nglGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, address);
-                MemoryUtil.memIntBuffer(address, width * height).get(pixels);
+                var buffer = MemoryUtil.memIntBuffer(address, rows * width);
+                for (int y = 0; y < height; y += rows) {
+                    int count = Math.min(rows, height - y);
+                    org.lwjgl.opengl.GL45C.nglGetTextureSubImage(glId, 0, 0, y, 0, width, count, 1,
+                            GL_RGBA, GL_UNSIGNED_BYTE, bytes, address);
+                    buffer.get(0, pixels, y * width, count * width);
+                }
             } finally {
                 MemoryUtil.nmemFree(address);
             }
         } finally {
             glPixelStorei(GL_PACK_ROW_LENGTH, previousRowLength);
             glPixelStorei(GL_PACK_IMAGE_HEIGHT, previousImageHeight);
+            glPixelStorei(org.lwjgl.opengl.GL12.GL_PACK_SKIP_IMAGES, previousSkipImages);
             glPixelStorei(GL_PACK_SKIP_ROWS, previousSkipRows);
             glPixelStorei(GL_PACK_SKIP_PIXELS, previousSkipPixels);
             glPixelStorei(GL_PACK_ALIGNMENT, previousAlignment);

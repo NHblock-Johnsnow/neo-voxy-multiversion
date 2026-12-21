@@ -3,6 +3,8 @@ package me.cortex.voxy.client.compat.create;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntityRenderer;
 import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.commonImpl.compat.ChunkBlockEntities;
+import me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
@@ -434,6 +436,14 @@ public final class KineticSnapshots {
     private static int sweepCursor;
     private static final int SWEEP_CHUNKS_PER_TICK = 48;
 
+    private static boolean mayBeKinetic(net.minecraft.world.level.block.state.BlockState state) {
+        return state.hasBlockEntity() && (!LittleTilesCompat.ENABLED || !LittleTilesCompat.isLittleTilesState(state));
+    }
+
+    private static java.util.List<KineticBlockEntity> kinetics(net.minecraft.world.level.chunk.LevelChunk chunk) {
+        return ChunkBlockEntities.collect(chunk, null, 0, KineticSnapshots::mayBeKinetic, KineticBlockEntity.class);
+    }
+
     private static void sweep(Minecraft mc, ClientLevel level, double camX, double camY, double camZ, double reachSq) {
         int radius = mc.options.getEffectiveRenderDistance() + 2;
         int diameter = radius * 2 + 1;
@@ -473,10 +483,7 @@ public final class KineticSnapshots {
             //chunk - resolving it per block entity re-walks sable's plot lookup for each one.
             boolean chunkIsShipBorne = me.cortex.voxy.client.compat.ShipBorne.isShipBorne(
                     (double) (cx << 4), (double) (cz << 4));
-            for (var be : levelChunk.getBlockEntities().values()) {
-                if (!(be instanceof KineticBlockEntity kbe)) {
-                    continue;
-                }
+            for (var kbe : kinetics(levelChunk)) {
                 BlockPos bePos = kbe.getBlockPos();
                 double distSq = bePos.distToCenterSqr(camX, camY, camZ);
                 if (distSq <= reachSq || chunkIsShipBorne) {
@@ -589,10 +596,7 @@ public final class KineticSnapshots {
         if (level != Minecraft.getInstance().level) {
             return; //leaving the dimension entirely - clearAll handles it
         }
-        for (var be : chunk.getBlockEntities().values()) {
-            if (!(be instanceof KineticBlockEntity kbe)) {
-                continue;
-            }
+        for (var kbe : kinetics(chunk)) {
             if (hasCurrentSnap(level, kbe.getBlockPos(), kbe.getBlockState())) {
                 continue;
             }

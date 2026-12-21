@@ -32,7 +32,7 @@ public final class DomumOrnamentumCompat {
     public static final String VARIANT_TYPE = "domum_ornamentum";
     private static final CapturedBlock[] NO_BLOCK_ENTITIES = new CapturedBlock[0];
 
-    private static final boolean LOADED = ModList.get().isLoaded(VARIANT_TYPE);
+    static final boolean LOADED = ModList.get().isLoaded(VARIANT_TYPE);
     private static final String PACKAGE_PREFIX = "com.ldtteam.domumornamentum";
     private static final String MODEL_PROPERTIES = PACKAGE_PREFIX + ".client.model.properties.ModProperties";
     private static final String TEXTURE_DATA_CLASS = PACKAGE_PREFIX + ".client.model.data.MaterialTextureData";
@@ -171,13 +171,13 @@ public final class DomumOrnamentumCompat {
     }
 
     /** 在调用线程冻结材质；后台只读取私有 NBT 和位置。 */
-    public static SectionBlockEntities captureBlockEntitiesBySection(LevelChunk chunk) {
-        if (!LOADED || chunk == null || chunk.getBlockEntities().isEmpty()) {
+    public static SectionBlockEntities captureBlockEntitiesBySection(LevelChunk chunk, java.util.Collection<BlockEntity> entities) {
+        if (!LOADED || chunk == null || entities.isEmpty()) {
             return SectionBlockEntities.EMPTY;
         }
 
         Map<Integer, ArrayList<CapturedBlock>> buckets = null;
-        for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+        for (BlockEntity blockEntity : entities) {
             if (blockEntity == null || !DOMUM_BLOCK_ENTITIES.get(blockEntity.getClass())) {
                 continue;
             }
@@ -194,20 +194,20 @@ public final class DomumOrnamentumCompat {
         }
 
         Map<Integer, CapturedBlock[]> sections = new HashMap<>(buckets.size());
-        buckets.forEach((sectionY, entities) ->
-                sections.put(sectionY, entities.toArray(CapturedBlock[]::new)));
+        buckets.forEach((sectionY, values) ->
+                sections.put(sectionY, values.toArray(CapturedBlock[]::new)));
         return new SectionBlockEntities(Map.copyOf(sections));
     }
 
-    public static CapturedBlock[] captureBlockEntities(LevelChunk chunk, LevelChunkSection section) {
+    public static CapturedBlock[] captureBlockEntities(LevelChunk chunk, LevelChunkSection section, java.util.Collection<BlockEntity> entities) {
         if (!LOADED || chunk == null || section == null
                 || !section.maybeHas(DOMUM_STATE_PREDICATE)
-                || chunk.getBlockEntities().isEmpty()) {
+                || entities.isEmpty()) {
             return NO_BLOCK_ENTITIES;
         }
 
         ArrayList<CapturedBlock> result = null;
-        for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+        for (BlockEntity blockEntity : entities) {
             if (blockEntity != null && DOMUM_BLOCK_ENTITIES.get(blockEntity.getClass())) {
                 CapturedBlock captured = capture(blockEntity);
                 if (captured == null) continue;

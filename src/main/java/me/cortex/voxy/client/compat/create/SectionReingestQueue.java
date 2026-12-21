@@ -17,25 +17,63 @@ public final class SectionReingestQueue {
             new it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap<>();
     private static final it.unimi.dsi.fastutil.longs.LongOpenHashSet QUEUED =
             new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    // 异步通知按区段去重，每批只向主线程提交一次。
+    private static final it.unimi.dsi.fastutil.longs.LongOpenHashSet incoming =
+            new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    private static ClientLevel incomingLevel;
     private static long clientTick;
     private static ClientLevel queueLevel;
 
     public static void scheduleSection(ClientLevel level, net.minecraft.core.BlockPos pos) {
-        if (level != queueLevel) {
-            clear();
+        var mc = Minecraft.getInstance();
+        long key = SectionPos.asLong(pos);
+        if (mc.isSameThread()) {
+            if (bind(mc, level)) enqueue(level, key);
+            return;
+        }
+        synchronized (incoming) {
+            if (mc.level != level) return;
+            if (incomingLevel != level) {
+                incoming.clear();
+                incomingLevel = level;
+            }
+            if (!incoming.add(key) || incoming.size() != 1) return;
+        }
+        mc.execute(() -> drain(mc, level));
+    }
+
+    private static void drain(Minecraft mc, ClientLevel level) {
+        synchronized (incoming) {
+            if (incomingLevel != level) return;
+            if (bind(mc, level)) incoming.forEach((long key) -> enqueue(level, key));
+            incoming.clear();
+            incomingLevel = null;
+        }
+    }
+
+    private static boolean bind(Minecraft mc, ClientLevel level) {
+        if (mc.level != level) return false;
+        if (queueLevel != level) {
+            QUEUE.clear();
+            QUEUED.clear();
             queueLevel = level;
         }
-        int sy = pos.getY() >> 4;
+        return true;
+    }
+
+    private static void enqueue(ClientLevel level, long key) {
+        int sy = SectionPos.y(key);
         if (sy < level.getMinSection() || sy >= level.getMaxSection()) return;
-        long key = SectionPos.asLong(pos);
         if (QUEUED.add(key)) queueFor(clientTick).enqueue(key);
     }
 
     public static void scheduleBox(ClientLevel level, AABB box, int delayTicks) {
-        if (level != queueLevel) {
-            clear();
-            queueLevel = level;
+        var mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) {
+            mc.execute(() -> scheduleBox(level, box, delayTicks));
+            return;
         }
+        if (!bind(mc, level)) return;
         int minX = SectionPos.blockToSectionCoord((int) Math.floor(box.minX));
         int maxX = SectionPos.blockToSectionCoord((int) Math.floor(box.maxX));
         int minY = Math.max(level.getMinSection(), SectionPos.blockToSectionCoord((int) Math.floor(box.minY)));
@@ -57,27 +95,26 @@ public final class SectionReingestQueue {
         }
     }
 
-    public static void tick(Minecraft mc) {
+    @net.neoforged.bus.api.SubscribeEvent
+    public static void logout(net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        clear();
+    }
+
+    @net.neoforged.bus.api.SubscribeEvent
+    public static void tick(net.neoforged.neoforge.client.event.ClientTickEvent.Post event) {
+        var mc = Minecraft.getInstance();
         clientTick++;
         var level = mc.level;
-        if (level != queueLevel) {
-            clear();
-            queueLevel = level;
-        }
+        if (level != queueLevel) bind(mc, level);
         if (level == null) return;
-        int done = 0;
-        while (done < SECTIONS_PER_TICK && !QUEUE.isEmpty()) {
+        for (int done = 0; done < SECTIONS_PER_TICK && !QUEUE.isEmpty(); done++) {
             var first = QUEUE.long2ObjectEntrySet().first();
-            if (first.getLongKey() > clientTick) return;
+            if (first.getLongKey() > clientTick) break;
             var pending = first.getValue();
-            // 到期时间之间排序，同一时间仍按通知顺序处理。
-            while (done < SECTIONS_PER_TICK && !pending.isEmpty()) {
-                long sectionPos = pending.dequeueLong();
-                QUEUED.remove(sectionPos);
-                done++;
-                reingest(level, sectionPos);
-            }
+            long key = pending.dequeueLong();
             if (pending.isEmpty()) QUEUE.remove(first.getLongKey());
+            QUEUED.remove(key);
+            reingest(level, key);
         }
     }
 
@@ -115,7 +152,11 @@ public final class SectionReingestQueue {
                 csp.x(), csp.y(), csp.z(), blp == null ? null : blp.copy(), slp == null ? null : slp.copy());
     }
 
-    public static void clear() {
+    private static void clear() {
+        synchronized (incoming) {
+            incoming.clear();
+            incomingLevel = null;
+        }
         QUEUE.clear();
         QUEUED.clear();
         queueLevel = null;

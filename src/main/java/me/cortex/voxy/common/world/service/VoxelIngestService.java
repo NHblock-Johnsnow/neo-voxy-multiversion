@@ -12,16 +12,19 @@ import me.cortex.voxy.common.world.WorldUpdater;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import me.cortex.voxy.commonImpl.compat.DomumOrnamentumCompat;
+import me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
+import me.cortex.voxy.commonImpl.compat.ChunkBlockEntities;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import org.jetbrains.annotations.NotNull;
 
 import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
+
 
 /** 将 Minecraft 区段快照排队转换为 Voxy 的体素区段。 */
 public class VoxelIngestService {
@@ -36,9 +39,10 @@ public class VoxelIngestService {
             LevelChunkSection section,
             DataLayer blockLight,
             DataLayer skyLight,
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.SectionSnapshot littleTiles,
+            LittleTilesCompat.SectionSnapshot littleTiles,
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.SectionSnapshot ae2Cables,
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.SectionSnapshot mekanismMachines) {
+        long tileKey() { return net.minecraft.core.BlockPos.asLong(cx, cy, cz); }
     }
     // 同坐标的不同世界、区块实例和无区块请求分别排队。
     private record IngestKey(WorldEngine world, LevelChunk chunk, int x, int y, int z) {}
@@ -67,8 +71,8 @@ public class VoxelIngestService {
                     task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.CreateCopycatCompat.beginSection(task.world.getMapper(), task.world.storage, task.chunk, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.beginSection(task.world.getMapper(), task.world.storage, task.chunk, task.section, task.cx, task.cy, task.cz);
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.beginSection(
-                    task.world.storage, task.littleTiles, task.section, task.cx, task.cy, task.cz);
+            LittleTilesCompat.beginSection(
+                    task.world.littleTiles, task, task.littleTiles, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.beginSection(
                     task.world.storage, task.ae2Cables, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.beginSection(
@@ -98,12 +102,13 @@ public class VoxelIngestService {
             DomumOrnamentumCompat.endSection();
             me.cortex.voxy.commonImpl.compat.CreateCopycatCompat.endSection();
             me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.endSection();
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.endSection();
+            LittleTilesCompat.endSection();
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.endSection();
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.endSection();
             //The queue holds a ref per task rather than a one-shot markActive stamp, so a large backlog
             //on a laggy system cannot let the idle cleaner close the world out from under its own
             //pending ingests
+            if (task.world.littleTiles != null) task.world.littleTiles.finish(task.tileKey(), task);
             task.world.releaseRef();
             me.cortex.voxy.commonImpl.VoxyProfile.end("ingest/section", tIngest);
         }
@@ -142,10 +147,6 @@ public class VoxelIngestService {
         return supplier;
     }
 
-    private static boolean shouldIngestSection(LevelChunkSection section, int cx, int cy, int cz) {
-        return true;
-    }
-
     // ---- 区段入队 ------------------------------------------------------
 
     public boolean enqueueIngest(WorldEngine engine, LevelChunk chunk) {
@@ -165,7 +166,7 @@ public class VoxelIngestService {
         boolean allEmpty = true;
         for (var section : chunk.getSections()) {
             i++;
-            if (section == null || !shouldIngestSection(section, chunk.getPos().x, i, chunk.getPos().z)) continue;
+            if (section == null) continue;
             allEmpty&=section.hasOnlyAir();
             var pos = SectionPos.of(chunk.getPos(), i);
             if (lightingProvider.getDebugSectionType(LightLayer.SKY, pos) != LayerLightSectionStorage.SectionType.LIGHT_AND_DATA && lightingProvider.getDebugSectionType(LightLayer.BLOCK, pos) != LayerLightSectionStorage.SectionType.LIGHT_AND_DATA)
@@ -177,17 +178,18 @@ public class VoxelIngestService {
 
         // Snapshot and group once on the caller thread. Each section job receives only its Domum
         // entities, avoiding repeated traversal of the live block-entity map on ingest workers.
-        var domumBlockEntities = DomumOrnamentumCompat.captureBlockEntitiesBySection(chunk);
-        var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
-        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
-        var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk);
+        var entities = ChunkBlockEntities.capture(chunk, null, 0);
+        var domumBlockEntities = DomumOrnamentumCompat.captureBlockEntitiesBySection(chunk, entities);
+        var littleTiles = LittleTilesCompat.capture(chunk, entities);
+        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk, entities);
+        var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk, entities);
 
         if (!gotLighting) {
             //Special case all empty chunk columns, we need to clear it out
             i = chunk.getMinSection() - 1;
             for (var section : chunk.getSections()) {
                 i++;
-                if (section == null || !shouldIngestSection(section, chunk.getPos().x, i, chunk.getPos().z)) continue;
+                if (section == null) continue;
                 if (!this.queueIngest(new IngestSection(
                         chunk.getPos().x, i, chunk.getPos().z, engine, chunk,
                         domumBlockEntities.forSection(i), snapshotCustomSection(section), null, null,
@@ -207,7 +209,7 @@ public class VoxelIngestService {
         i = chunk.getMinSection() - 1;
         for (var section : chunk.getSections()) {
             i++;
-            if (section == null || !shouldIngestSection(section, chunk.getPos().x, i, chunk.getPos().z)) continue;
+            if (section == null) continue;
             var pos = SectionPos.of(chunk.getPos(), i);
 
             var bl = blp.getDataLayerData(pos);
@@ -252,13 +254,16 @@ public class VoxelIngestService {
         this.service.shutdown();
         //Every queued task still holds a world ref - drain and release so worlds can close
         while (!this.ingestQueue.isEmpty()) {
-            this.ingestQueue.removeFirst().world().releaseRef();
+            var task = this.ingestQueue.removeFirst();
+            if (task.world.littleTiles != null) task.world.littleTiles.finish(task.tileKey(), task);
+            task.world.releaseRef();
         }
     }
 
     /** 快照成功后才持有引用；与停止入队共用锁，避免清队列后再追加任务。 */
     private synchronized boolean queueIngest(IngestSection task) {
         if (!this.accepting || !this.service.isLive()) return false;
+        if (task.world.littleTiles != null) task.world.littleTiles.register(task.tileKey(), task);
         var key = new IngestKey(task.world, task.chunk, task.cx, task.cy, task.cz);
         // 替换待处理快照，沿用原有队位、世界引用和执行许可。
         if (this.ingestQueue.replace(key, task) != null) return true;
@@ -298,14 +303,15 @@ public class VoxelIngestService {
 
     /** 供网络/兼容层提交单个区段，调用方不直接接触队列引用计数。 */
     private boolean rawIngest0(WorldEngine engine, LevelChunk chunk, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
+        var entities = ChunkBlockEntities.capture(chunk, section, y);
         DomumOrnamentumCompat.CapturedBlock[] domumBlockEntities =
-                DomumOrnamentumCompat.captureBlockEntities(chunk, section);
-        var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
-        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
-        var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk);
+                DomumOrnamentumCompat.captureBlockEntities(chunk, section, entities);
+        var littleTiles = LittleTilesCompat.captureSection(chunk, y, entities);
+        var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk, entities);
+        var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk, entities);
         return this.queueIngest(new IngestSection(
                 x, y, z, engine, chunk, domumBlockEntities, snapshotCustomSection(section), bl, sl,
-                littleTiles == null ? null : littleTiles.section(y),
+                littleTiles,
                 ae2Cables == null ? null : ae2Cables.section(y),
                 mekanismMachines == null ? null : mekanismMachines.section(y)));
     }
@@ -337,7 +343,6 @@ public class VoxelIngestService {
     }
 
     public static boolean rawIngest(WorldEngine engine, LevelChunk chunk, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
-        if (!shouldIngestSection(section, x, y, z)) return false;
         if (chunk == null) {
             me.cortex.voxy.commonImpl.PerfStats.sectionIngestedChunkless.increment();
         } else {

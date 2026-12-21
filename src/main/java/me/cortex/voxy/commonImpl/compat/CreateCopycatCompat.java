@@ -178,55 +178,44 @@ public final class CreateCopycatCompat {
             return;
         }
 
-        int minY = sectionY << 4;
-        int maxY = minY + 15;
-
-        try {
-            for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
-                if (!CopycatCommon.isCopycatClass(blockEntity)) {
+        for (BlockEntity blockEntity : ChunkBlockEntities.collect(chunk, section, sectionY,
+                COPYCAT_STATE_PREDICATE, BlockEntity.class)) {
+            if (!CopycatCommon.isCopycatClass(blockEntity)) continue;
+            BlockPos pos = blockEntity.getBlockPos();
+            try {
+                int lx = pos.getX() & 15;
+                int ly = pos.getY() & 15;
+                int lz = pos.getZ() & 15;
+                BlockState state = section.getBlockState(lx, ly, lz);
+                if (state == null || state.isAir()) {
                     continue;
                 }
-                BlockPos pos = blockEntity.getBlockPos();
-                if (pos.getY() < minY || pos.getY() > maxY) {
+
+                MaterialSet materials = extractMaterials(blockEntity);
+                if (materials == null) {
+                    materials = baseMaterialsFor(state);
+                }
+                if (materials == null) {
                     continue;
                 }
 
-                try {
-                    int lx = pos.getX() & 15;
-                    int ly = pos.getY() & 15;
-                    int lz = pos.getZ() & 15;
-                    BlockState state = section.getBlockState(lx, ly, lz);
-                    if (state == null || state.isAir()) {
-                        continue;
+                MaterialKey mk = MATERIAL_KEYS.get(materials);
+                if (mk == null) {
+                    me.cortex.voxy.commonImpl.PerfStats.copycatKeyMiss.increment();
+                    mk = createMaterialKey(materials);
+                    MaterialKey prior = MATERIAL_KEYS.putIfAbsent(materials, mk);
+                    if (prior != null) {
+                        mk = prior;
                     }
-
-                    MaterialSet materials = extractMaterials(blockEntity);
-                    if (materials == null) {
-                        materials = baseMaterialsFor(state);
-                    }
-                    if (materials == null) {
-                        continue;
-                    }
-
-                    MaterialKey mk = MATERIAL_KEYS.get(materials);
-                    if (mk == null) {
-                        me.cortex.voxy.commonImpl.PerfStats.copycatKeyMiss.increment();
-                        mk = createMaterialKey(materials);
-                        MaterialKey prior = MATERIAL_KEYS.putIfAbsent(materials, mk);
-                        if (prior != null) {
-                            mk = prior;
-                        }
-                    } else {
-                        me.cortex.voxy.commonImpl.PerfStats.copycatKeyHit.increment();
-                    }
-
-                    int mappedId = mapper.getIdForBlockStateVariant(state, VARIANT_TYPE, mk.key, mk.data);
-                    materialsFor(mapper).putIfAbsent(mappedId, materials);
-                    mappings.put(lx | (lz << 4) | (ly << 8), mappedId);
-                } catch (Throwable ignored) {
+                } else {
+                    me.cortex.voxy.commonImpl.PerfStats.copycatKeyHit.increment();
                 }
+
+                int mappedId = mapper.getIdForBlockStateVariant(state, VARIANT_TYPE, mk.key, mk.data);
+                materialsFor(mapper).putIfAbsent(mappedId, materials);
+                mappings.put(lx | (lz << 4) | (ly << 8), mappedId);
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         mappings.active = mappings.touchedCount != 0;
         //Recorded while the block entities are readable, which is the only moment the material can be

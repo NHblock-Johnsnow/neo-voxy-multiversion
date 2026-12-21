@@ -101,10 +101,10 @@ public final class MekanismCompat {
                 || path.equals("diversion_transporter") || path.equals("restrictive_transporter");
     }
 
-    public static CapturedChunk capture(LevelChunk chunk) {
-        if (!ENABLED || chunk == null || chunk.getBlockEntities().isEmpty()) return null;
+    public static CapturedChunk capture(LevelChunk chunk, java.util.Collection<BlockEntity> entities) {
+        if (!ENABLED || chunk == null || entities.isEmpty()) return null;
         Map<Integer, SectionBuilder> grouped = null;
-        for (BlockEntity be : chunk.getBlockEntities().values()) {
+        for (BlockEntity be : entities) {
             BlockState state = be.getBlockState();
             if (!isSpecialMachineState(state)) continue;
             BlockPos pos = be.getBlockPos();

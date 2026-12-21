@@ -839,9 +839,7 @@ public class ModelFactory {
             if (!this.biomes.isEmpty()) {
                 uploadResult.biomeUploadIndex = biomeIndex;
                 long clrUploadPtr = (uploadResult.biomeUpload = new MemoryBuffer(4L * this.biomes.size())).address;
-                for (var biome : this.biomes) {
-                    MemoryUtil.memPutInt(clrUploadPtr, captureColourConstant(colourProvider, colourState, biome) | 0xFF000000); clrUploadPtr += 4;
-                }
+                this.writeBiomeRow(clrUploadPtr, colourProvider, colourState);
                 this.blendPalette.mirrorRow(modelId, biomeIndex,
                         uploadResult.biomeUpload.address, this.biomes.size());
             }
@@ -916,8 +914,8 @@ public class ModelFactory {
         private final MemoryBuffer biomeColourBuffer;
         private final MemoryBuffer modelBiomeIndexPairs;
         private BiomeUploadResult(int biomes, int models) {
-            this.biomeColourBuffer = new MemoryBuffer(biomes*models*4);
-            this.modelBiomeIndexPairs = new MemoryBuffer(models*8);
+            this.biomeColourBuffer = new MemoryBuffer(4L * biomes * models);
+            this.modelBiomeIndexPairs = new MemoryBuffer(8L * models);
         }
 
         public void upload(ModelStore store) {
@@ -946,6 +944,15 @@ public class ModelFactory {
         }
     }
 
+    private void writeBiomeRow(long address, BlockColor provider, BlockState state) {
+        // 群系可能乱序到达，缺失 ID 也要占位，避免后续颜色错列。
+        for (int i = 0; i < this.biomes.size(); i++) {
+            Biome biome = this.biomes.get(i);
+            int colour = biome == null ? -1 : captureColourConstant(provider, state, biome) | 0xFF000000;
+            MemoryUtil.memPutInt(address + i * 4L, colour);
+        }
+    }
+
     private BiomeUploadResult addBiome0(int id, Biome biome) {
         if (biome == null) {
             throw new IllegalStateException("Null biome");
@@ -953,7 +960,7 @@ public class ModelFactory {
         for (int i = this.biomes.size(); i <= id; i++) {
             this.biomes.add(null);
         }
-        var oldBiome = this.biomes.set(id, biome);
+        var oldBiome = this.biomes.get(id);
 
         if (oldBiome != null && oldBiome != biome) {
             throw new IllegalStateException("Biome was put in an id that was not null");
@@ -963,6 +970,7 @@ public class ModelFactory {
             return null;
         }
 
+        this.biomes.set(id, biome);
         if (this.modelsRequiringBiomeColours.isEmpty()) return null;
 
         var result = new BiomeUploadResult(this.biomes.size(), this.modelsRequiringBiomeColours.size());
@@ -978,12 +986,7 @@ public class ModelFactory {
             int biomeIndex = (i++) * this.biomes.size();
             MemoryUtil.memPutLong(modelUpPtr, Integer.toUnsignedLong(entry.left())|(Integer.toUnsignedLong(biomeIndex)<<32));modelUpPtr+=8;
             long clrUploadPtr = result.biomeColourBuffer.address + biomeIndex * 4L;
-            for (var biomeE : this.biomes) {
-                if (biomeE == null) {
-                    continue;//If null, ignore
-                }
-                MemoryUtil.memPutInt(clrUploadPtr, captureColourConstant(colourProvider, entry.right(), biomeE)|0xFF000000); clrUploadPtr += 4;
-            }
+            this.writeBiomeRow(clrUploadPtr, colourProvider, entry.right());
         }
 
         this.blendPalette.mirrorRebuild(result.modelBiomeIndexPairs.address,

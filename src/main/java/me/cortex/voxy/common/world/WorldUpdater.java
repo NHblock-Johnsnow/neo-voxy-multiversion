@@ -22,13 +22,17 @@ public class WorldUpdater {
 
         if (!into.isLive) throw new IllegalStateException("World is not live");
         var base = into.acquire(0, section.x >> 1, section.y >> 1, section.z >> 1);
+        Throwable failure = null;
         try {
             // 同一底层区段的写入与父层传播保持顺序，避免季节刷新被迟到的旧 mip 覆盖。
             synchronized (base) {
                 insertUpdateLocked(into, section, base);
             }
+        } catch (RuntimeException | Error error) {
+            failure = error;
+            throw error;
         } finally {
-            base.release();
+            releaseAfter(base, failure);
         }
     }
 
@@ -36,6 +40,7 @@ public class WorldUpdater {
     public static boolean insertUpdateIfMissing(WorldEngine world, VoxelizedSection input, boolean uniform, long uniformValue) {
         if (VoxyCommon.IS_MINE_IN_ABYSS || !world.isLive()) return false;
         var base = world.acquire(0, input.x >> 1, input.y >> 1, input.z >> 1);
+        Throwable failure = null;
         try {
             synchronized (base) {
                 // 保留旧缓存和已采集区段，包括已知空气。
@@ -49,8 +54,21 @@ public class WorldUpdater {
                 insertUpdateLocked(world, input, base);
                 return true;
             }
+        } catch (RuntimeException | Error error) {
+            failure = error;
+            throw error;
         } finally {
-            base.release();
+            releaseAfter(base, failure);
+        }
+    }
+
+    // release 可能在扣减引用后失败。保留首次异常，不重试释放。
+    private static void releaseAfter(WorldSection section, Throwable failure) {
+        try {
+            section.release();
+        } catch (RuntimeException | Error error) {
+            if (failure == null) throw error;
+            if (error != failure) failure.addSuppressed(error);
         }
     }
 
@@ -60,7 +78,6 @@ public class WorldUpdater {
             for (int lvl = 0; lvl <= MAX_LOD_LAYER; lvl++) {
                 var worldSection = lvl == 0 ? base : into.acquire(lvl,
                         section.x >> (lvl + 1), section.y >> (lvl + 1), section.z >> (lvl + 1));
-                boolean retain = false;
                 try {
                     synchronized (worldSection) {
                         int emptinessStateChange = 0;
@@ -91,15 +108,17 @@ public class WorldUpdater {
                         // 每层都核对当前子段，保证中断后的相同输入能补全父层状态。
                         if (lvl < MAX_LOD_LAYER) {
                             previousSection = worldSection;
-                            retain = true;
                         }
                     }
-                } finally {
-                    if (worldSection != base && !retain) worldSection.release();
+                } catch (RuntimeException | Error failure) {
+                    if (worldSection != base) releaseAfter(worldSection, failure);
+                    throw failure;
                 }
+                if (lvl == MAX_LOD_LAYER && worldSection != base) worldSection.release();
             }
-        } finally {
-            if (previousSection != null && previousSection != base) previousSection.release();
+        } catch (RuntimeException | Error failure) {
+            if (previousSection != null && previousSection != base) releaseAfter(previousSection, failure);
+            throw failure;
         }
     }
 

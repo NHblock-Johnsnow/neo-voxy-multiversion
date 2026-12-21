@@ -27,6 +27,11 @@ public abstract class MixinLittleTilesBlockEntity {
         this.voxy$queueSection();
     }
 
+    @Inject(method = "updateTiles(ZZ)V", at = @At("RETURN"), remap = false, require = 0)
+    private void voxy$afterEdit(boolean neighbors, boolean faces, CallbackInfo ci) {
+        this.voxy$queueSection();
+    }
+
     @Unique
     private void voxy$queueSection() {
         // 初始 NBT 可能先于 setLevel；两条通知按区段合并，下一 tick 再读取完整内容。

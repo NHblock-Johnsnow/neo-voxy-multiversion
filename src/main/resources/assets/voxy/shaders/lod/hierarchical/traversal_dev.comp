@@ -145,7 +145,7 @@ void traverse(in UnpackedNode node) {
             if (hasChildren(node)) {
                 enqueueChildren(node);
             } else {
-                addRequest(node);
+                if ((node.flags & 2u) == 0u || !hasMesh(node)) addRequest(node);
 
                 bool shouldRenderSelf = renderDistance<0.0f;
                 if (!shouldRenderSelf) {

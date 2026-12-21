@@ -134,29 +134,33 @@ public class RenderGenerationService {
         return WorldEngine.getLevel(pos) > 2;
     }
 
+    private boolean retireTask(BuildTask task) {
+        long stamp = this.taskMapLock.writeLock();
+        try {
+            return this.taskMap.remove(task.position, task);
+        } finally {
+            this.taskMapLock.unlockWrite(stamp);
+        }
+    }
+
     private void processJob(RenderDataFactory factory, IntOpenHashSet seenMissedIds) {
         BuildTask task = this.taskQueue.poll();
         this.taskQueueCount.decrementAndGet();
 
         boolean shouldFreeSection = true;
 
-        WorldSection section;
-        if (task.section == null) {
-            section = this.acquireSection(task.position);
-        } else {
-            section = task.section;
-        }
-
-
-        {//Remove the task from the map, this is done before we check for null sections as well the task map needs to be correct
-            long stamp = this.taskMapLock.writeLock();
-            var rtask = this.taskMap.remove(task.position);
-            if (rtask != task) {
-                this.taskMapLock.unlockWrite(stamp);
-                throw new IllegalStateException();
+        WorldSection section = task.section;
+        if (section == null) {
+            try {
+                section = this.acquireSection(task.position);
+            } catch (RuntimeException | Error failure) {
+                // 已出队的任务不能继续占用位置，允许后续更新重新提交。
+                this.retireTask(task);
+                throw failure;
             }
-            this.taskMapLock.unlockWrite(stamp);
         }
+
+        if (!this.retireTask(task)) throw new IllegalStateException();
 
         if (section == null) {
             if (this.resultConsumer != null) {

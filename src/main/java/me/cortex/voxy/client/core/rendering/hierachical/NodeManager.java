@@ -1090,29 +1090,22 @@ public class NodeManager {
                 return;
             }
 
-            //Mark node as having an inflight request
-            this.nodeData.markRequestInFlight(nodeId);
-
-            //The hard one of processRequest, spin up a new request for the node
-            this.makeLeafChildRequest(nodeId);
-
+            this.makeLeafChildRequest(nodeId, pos);
         } else {
             this.processInnerRequest(pos, nodeId);
         }
     }
 
-    private void makeLeafChildRequest(int nodeId) {
-        long pos = this.nodeData.nodePosition(nodeId);
+    private void makeLeafChildRequest(int nodeId, long pos) {
         byte childExistence = this.nodeData.getNodeChildExistence(nodeId);
-
         if (childExistence == 0) {
-            if (!this.topLevelNodes.contains(pos)) {//Top level nodes are special, as they can have a request with child existence of 0 for performance reasons
-                Logger.warn("Not creating a leaf request with existence mask of 0 at pos", WorldEngine.pprintPos(pos));
-                this.nodeData.unmarkRequestInFlight(nodeId);
-                this.invalidateNode(nodeId);
-                return;
-            }
+            // 顶层空叶等待子区段变化后重新发布。
+            if (this.topLevelNodes.contains(pos)) return;
+            Logger.warn("Not creating a leaf request with existence mask of 0 at pos", WorldEngine.pprintPos(pos));
+            this.invalidateNode(nodeId);
+            return;
         }
+        this.nodeData.markRequestInFlight(nodeId);
 
         //Enqueue a leaf expansion request
         var request = new NodeChildRequest(pos);
