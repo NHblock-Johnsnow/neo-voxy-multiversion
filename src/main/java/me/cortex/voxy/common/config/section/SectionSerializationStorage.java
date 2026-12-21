@@ -64,6 +64,11 @@ public class SectionSerializationStorage extends SectionStorage {
     }
 
     @Override
+    public void forEachAuxKey(String table, java.util.function.LongConsumer consumer) {
+        this.backend.forEachAuxKey(table, consumer);
+    }
+
+    @Override
     public void forEachAux(String table, StorageBackend.AuxEntryConsumer consumer) {
         this.backend.forEachAux(table, consumer);
     }

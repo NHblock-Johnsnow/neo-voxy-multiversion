@@ -53,7 +53,6 @@ Integrations activate only when the corresponding mod is installed. The version 
 | [节气 / Ecliptic Seasons](https://www.curseforge.com/minecraft/mc-mods/ecliptic-seasons)<br>MC 1.21.1 + Ecliptic Seasons 0.15.0-rc-3-1 | ✅ | LOD seasonal snow, frozen water, seasonal models, and colours |
 | [模拟殖民地 / Domum Ornamentum](https://www.curseforge.com/minecraft/mc-mods/domum-ornamentum)<br>MC 1.21.1 + Domum Ornamentum 1.0.236-snapshot | ✅ | LOD Domum Ornamentum models and materials |
 | [框架方块 / FramedBlocks](https://www.curseforge.com/minecraft/mc-mods/framedblocks)<br>MC 1.21.1 + FramedBlocks 10.6.1 | ✅ | LOD framed blocks and camouflage materials |
-| [小方块 / LittleTiles](https://www.curseforge.com/minecraft/mc-mods/littletiles)<br>MC 1.21.1 + LittleTiles 1.6.0-pre226 | 🧪 | Experimental functionality only; poor performance |
 | [应用能源2 / Applied Energistics 2](https://www.curseforge.com/minecraft/mc-mods/applied-energistics-2)<br>MC 1.21.1 + AE2 19.2.20 | ✅ | LOD full cable lineup, panel parts, and cable facades |
 | [通用机械 / Mekanism](https://www.curseforge.com/minecraft/mc-mods/mekanism)<br>MC 1.21.1 + Mekanism 10.7.19.85 / MekMM 1.4.2 | ✅ | LOD wind generators (with rotating blades), large machines, and Mekanism: More Machine support |
 | [Voxy SeedGen / Voxy SeedGen](https://modrinth.com/mod/voxy-seedgen)<br>MC 1.21.1 / 1.20.1 / 26.1.2 + Voxy SeedGen 0.3.1 | ✅ | Fast seed-based distant LOD terrain generation compatibility |
@@ -80,3 +79,5 @@ The scripts prefer `JAVA_HOME_17`, `JAVA_HOME_21`, and `JAVA_HOME_25`. On Linux/
 ## License
 
 See the license files shipped with each edition.
+
+Client add-ons can register block entity models through `SectionModelApi.register` and request a section refresh through `SectionModelApi.changed` (1.21.1).

@@ -118,6 +118,18 @@ neoForge {
     }
 }
 
+sourceSets.create('sectionModelTest') {
+    compileClasspath = sourceSets.main.output + sourceSets.main.compileClasspath
+}
+tasks.register('sectionModelSmoke', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.sectionModelTest.output + sourceSets.main.runtimeClasspath
+    mainClass = 'me.cortex.voxy.commonImpl.compat.section.SectionModelsSmoke'
+    workingDir = layout.buildDirectory.get().asFile
+}
+
+tasks.named('check') { dependsOn 'sectionModelSmoke' }
+
 tasks.register('checkLangKeys') {
     def langDir = file('src/main/resources/assets/voxy/lang')
     def javaDir = file('src/main/java')

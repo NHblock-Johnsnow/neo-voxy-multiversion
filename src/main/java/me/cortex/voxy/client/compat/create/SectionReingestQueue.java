@@ -17,6 +17,8 @@ public final class SectionReingestQueue {
             new it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap<>();
     private static final it.unimi.dsi.fastutil.longs.LongOpenHashSet QUEUED =
             new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    private static final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap LIGHT_RETRIES =
+            new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
     private static long clientTick;
     private static ClientLevel queueLevel;
 
@@ -75,7 +77,8 @@ public final class SectionReingestQueue {
                 long sectionPos = pending.dequeueLong();
                 QUEUED.remove(sectionPos);
                 done++;
-                reingest(level, sectionPos);
+                int attempts = LIGHT_RETRIES.remove(sectionPos);
+                reingest(level, sectionPos, attempts);
             }
             if (pending.isEmpty()) QUEUE.remove(first.getLongKey());
         }
@@ -92,7 +95,7 @@ public final class SectionReingestQueue {
 
     //Same recipe as the per-block trigger in MixinClientLevel: live section reference plus copied
     //light layers, through the shared ingest pipeline.
-    private static void reingest(ClientLevel level, long sectionPos) {
+    private static void reingest(ClientLevel level, long sectionPos, int attempts) {
         if (me.cortex.voxy.commonImpl.VoxyCommon.getInstance() == null
                 || !me.cortex.voxy.client.config.VoxyConfig.CONFIG.ingestEnabled) {
             return;
@@ -109,6 +112,15 @@ public final class SectionReingestQueue {
         }
         var section = levelChunk.getSection(level.getSectionIndexFromSectionY(csp.y()));
         var lp = level.getLightEngine();
+        // BE notifications can precede ClientPacketListener's queued light update. Never
+        // overwrite an entire terrain section with zeroes while waiting for the column.
+        if (!lp.lightOnInSection(csp)) {
+            if (attempts < 12 && QUEUED.add(sectionPos)) {
+                LIGHT_RETRIES.put(sectionPos, (byte)(attempts + 1));
+                queueFor(clientTick + Math.min(8, 1 << attempts)).enqueue(sectionPos);
+            }
+            return;
+        }
         var blp = lp.getLayerListener(LightLayer.BLOCK).getDataLayerData(csp);
         var slp = lp.getLayerListener(LightLayer.SKY).getDataLayerData(csp);
         me.cortex.voxy.common.world.service.VoxelIngestService.rawIngest(wi, levelChunk, section,
@@ -118,6 +130,7 @@ public final class SectionReingestQueue {
     public static void clear() {
         QUEUE.clear();
         QUEUED.clear();
+        LIGHT_RETRIES.clear();
         queueLevel = null;
     }
 }

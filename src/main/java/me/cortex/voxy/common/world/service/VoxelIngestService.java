@@ -1,6 +1,7 @@
 package me.cortex.voxy.common.world.service;
 
 import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.commonImpl.compat.section.SectionModels;
 import me.cortex.voxy.common.thread.Service;
 import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.voxelization.ILightingSupplier;
@@ -36,7 +37,7 @@ public class VoxelIngestService {
             LevelChunkSection section,
             DataLayer blockLight,
             DataLayer skyLight,
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.SectionSnapshot littleTiles,
+            SectionModels.Capture models,
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.SectionSnapshot ae2Cables,
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.SectionSnapshot mekanismMachines) {
     }
@@ -67,8 +68,8 @@ public class VoxelIngestService {
                     task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.CreateCopycatCompat.beginSection(task.world.getMapper(), task.world.storage, task.chunk, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.beginSection(task.world.getMapper(), task.world.storage, task.chunk, task.section, task.cx, task.cy, task.cz);
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.beginSection(
-                    task.world.storage, task.littleTiles, task.section, task.cx, task.cy, task.cz);
+            SectionModels.beginSection(
+                    task.world.storage, task.models, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.beginSection(
                     task.world.storage, task.ae2Cables, task.section, task.cx, task.cy, task.cz);
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.beginSection(
@@ -98,7 +99,7 @@ public class VoxelIngestService {
             DomumOrnamentumCompat.endSection();
             me.cortex.voxy.commonImpl.compat.CreateCopycatCompat.endSection();
             me.cortex.voxy.commonImpl.compat.FramedBlocksCompat.endSection();
-            me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.endSection();
+            SectionModels.endSection();
             me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.endSection();
             me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.endSection();
             //The queue holds a ref per task rather than a one-shot markActive stamp, so a large backlog
@@ -178,7 +179,7 @@ public class VoxelIngestService {
         // Snapshot and group once on the caller thread. Each section job receives only its Domum
         // entities, avoiding repeated traversal of the live block-entity map on ingest workers.
         var domumBlockEntities = DomumOrnamentumCompat.captureBlockEntitiesBySection(chunk);
-        var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
+        var models = SectionModels.capture(chunk, null);
         var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
         var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk);
 
@@ -191,7 +192,7 @@ public class VoxelIngestService {
                 if (!this.queueIngest(new IngestSection(
                         chunk.getPos().x, i, chunk.getPos().z, engine, chunk,
                         domumBlockEntities.forSection(i), snapshotCustomSection(section), null, null,
-                        littleTiles == null ? null : littleTiles.section(i),
+                        models.get(i),
                         ae2Cables == null ? null : ae2Cables.section(i),
                         mekanismMachines == null ? null : mekanismMachines.section(i)))) {
                     break;
@@ -231,7 +232,7 @@ public class VoxelIngestService {
             if (!this.queueIngest(new IngestSection(
                     chunk.getPos().x, i, chunk.getPos().z, engine, chunk,
                     domumBlockEntities.forSection(i), snapshotCustomSection(section), bl, sl,
-                    littleTiles == null ? null : littleTiles.section(i),
+                    models.get(i),
                     ae2Cables == null ? null : ae2Cables.section(i),
                     mekanismMachines == null ? null : mekanismMachines.section(i)))) {
                 break;
@@ -261,7 +262,18 @@ public class VoxelIngestService {
         if (!this.accepting || !this.service.isLive()) return false;
         var key = new IngestKey(task.world, task.chunk, task.cx, task.cy, task.cz);
         // 替换待处理快照，沿用原有队位、世界引用和执行许可。
-        if (this.ingestQueue.replace(key, task) != null) return true;
+        var pending = this.ingestQueue.get(key);
+        if (pending != null) {
+            // A later off-thread terrain refresh cannot capture live models. Keep the pending
+            // game-thread copy; beginSection still checks every holder against the new terrain.
+            if (task.models == null && pending.models != null) {
+                task = new IngestSection(task.cx, task.cy, task.cz, task.world, task.chunk,
+                        task.domumBlockEntities, task.section, task.blockLight, task.skyLight,
+                        pending.models, task.ae2Cables, task.mekanismMachines);
+            }
+            this.ingestQueue.put(key, task);
+            return true;
+        }
         task.world.acquireRef();
         boolean queued = false;
         try {
@@ -298,14 +310,23 @@ public class VoxelIngestService {
 
     /** 供网络/兼容层提交单个区段，调用方不直接接触队列引用计数。 */
     private boolean rawIngest0(WorldEngine engine, LevelChunk chunk, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
+        // Match full-column ingest for live client sections. A null sky layer can mean
+        // implicit sky above light storage; an explicit zero layer is genuine darkness.
+        if (chunk != null && chunk.getLevel().isClientSide() && sl == null) {
+            var pos = SectionPos.of(x, y, z);
+            var lights = chunk.getLevel().getLightEngine();
+            if (bl == null && !lights.lightOnInSection(pos)) return false;
+            int uniform = lights.getLayerListener(LightLayer.SKY).getLightValue(pos.origin());
+            if (uniform > 0) sl = new DataLayer(uniform);
+        }
         DomumOrnamentumCompat.CapturedBlock[] domumBlockEntities =
                 DomumOrnamentumCompat.captureBlockEntities(chunk, section);
-        var littleTiles = me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesCompat.capture(chunk);
+        var models = SectionModels.capture(chunk, y);
         var ae2Cables = me.cortex.voxy.commonImpl.compat.ae2.Ae2Compat.capture(chunk);
         var mekanismMachines = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.capture(chunk);
         return this.queueIngest(new IngestSection(
                 x, y, z, engine, chunk, domumBlockEntities, snapshotCustomSection(section), bl, sl,
-                littleTiles == null ? null : littleTiles.section(y),
+                models.get(y),
                 ae2Cables == null ? null : ae2Cables.section(y),
                 mekanismMachines == null ? null : mekanismMachines.section(y)));
     }

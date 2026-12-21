@@ -27,7 +27,6 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
     private static boolean simulatedInstalled;
     private static boolean bitsNBobsInstalled;
     private static boolean azimuthInstalled;
-    private static boolean littleTilesInstalled;
 
     private static boolean isLoadedEarly(String modId) {
         var list = LoadingModList.get();
@@ -57,7 +56,6 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
         simulatedInstalled = isLoadedEarly("simulated");
         bitsNBobsInstalled = isLoadedEarly("bits_n_bobs");
         azimuthInstalled = isLoadedEarly("azimuth");
-        littleTilesInstalled = isLoadedEarly("littletiles");
 
         if (isLoadedEarly("eclipticseasons_voxycompact")) {
             org.slf4j.LoggerFactory.getLogger("voxy").error(
@@ -134,9 +132,6 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
             mixins.add("create.AccessorGantryContraptionEntity");
             mixins.add("create.AccessorFlywheelStorage");
             mixins.add("create.MixinAnimationTickHolder");
-        }
-        if (littleTilesInstalled) {
-            mixins.add("littletiles.MixinLittleTilesBlockEntity");
         }
         if (sodiumExtraInstalled) {
             mixins.add("sodiumextra.MixinFogDistanceHelper");

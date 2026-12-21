@@ -56,6 +56,8 @@ public final class LodPipelineHooks {
         default void collectNativeDepth(NativeDepthProtection.Batch batch) {}
 
         default void onResourceReload() {}
+
+        default void addDebug(List<String> debug) {}
     }
 
     public interface TranslucentRenderer {
@@ -76,6 +78,10 @@ public final class LodPipelineHooks {
     private static final List<TranslucentRenderer> TRANSLUCENT_RENDERERS = new CopyOnWriteArrayList<>();
     static void collectNativeDepth(NativeDepthProtection.Batch batch) {
         for (int i = 0; i < RENDERERS.size(); i++) RENDERERS.get(i).collectNativeDepth(batch);
+    }
+
+    public static void addDebug(List<String> debug) {
+        for (var renderer : RENDERERS) renderer.addDebug(debug);
     }
 
     private static boolean errored;

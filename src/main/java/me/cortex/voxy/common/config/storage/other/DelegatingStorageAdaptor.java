@@ -50,6 +50,11 @@ public class DelegatingStorageAdaptor extends StorageBackend {
     public void deleteAux(String table, long key) {this.delegate.deleteAux(table, key);}
 
     @Override
+    public void forEachAuxKey(String table, java.util.function.LongConsumer consumer) {
+        this.delegate.forEachAuxKey(table, consumer);
+    }
+
+    @Override
     public void forEachAux(String table, AuxEntryConsumer consumer) {this.delegate.forEachAux(table, consumer);}
 
     @Override

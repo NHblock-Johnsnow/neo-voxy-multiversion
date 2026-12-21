@@ -78,8 +78,6 @@ public class VoxyConfig {
     public int distantSimulatedLaserMaxChunks = 0;
     public boolean distantFramedBlocks = true;
     public int distantFramedBlocksMaxChunks = 0;
-    public boolean distantLittleTiles = true;
-    public int distantLittleTilesMaxChunks = 0;
     public boolean distantDomum = true;
     public int distantDomumMaxChunks = 0;
     public boolean distantAe2Cables = true;

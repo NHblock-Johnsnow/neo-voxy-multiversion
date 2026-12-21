@@ -9,11 +9,14 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 
-/** 客户端刻末轮转上传。每个联动最多两个在途结果，推迟时保持原队列顺序。 */
+/** 客户端刻末轮转上传。默认每源两个结果，所有源共享字节预算，推迟时保持原队列顺序。 */
 public final class MeshUploadBudget<T> {
-    private static final int MAX_UPLOADS = 4, PER_SOURCE = 2;
-    private static final long LIMIT = 4L << 20;
-    private static final MeshUploadBudget<?>[] SLOTS = new MeshUploadBudget<?>[3];
+    private static final int MAX_UPLOADS = 32;
+    private static final long LIMIT = 8L << 20;
+    private static long deadline;
+    private static MeshUploadBudget<?>[] SLOTS = new MeshUploadBudget<?>[4];
+    private static int maxPasses;
+    private final int perTick;
     private static int count, cursor, uploads, deferred;
     private static long bytes, peak;
 
@@ -28,6 +31,13 @@ public final class MeshUploadBudget<T> {
 
     public MeshUploadBudget(ConcurrentLinkedQueue<T> queue, ToLongFunction<T> prepare,
                             Consumer<T> upload, Runnable schedule) {
+        this(queue, prepare, upload, schedule, 2);
+    }
+
+    public MeshUploadBudget(ConcurrentLinkedQueue<T> queue, ToLongFunction<T> prepare,
+                            Consumer<T> upload, Runnable schedule, int perTick) {
+        this.perTick = Math.clamp(perTick, 1, MAX_UPLOADS);
+        maxPasses = Math.max(maxPasses, this.perTick);
         this.queue = queue;
         this.prepare = prepare;
         this.upload = upload;
@@ -35,6 +45,7 @@ public final class MeshUploadBudget<T> {
         if (count == 0) {
             NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, ClientTickEvent.Post.class, MeshUploadBudget::flush);
         }
+        if (count == SLOTS.length) SLOTS = java.util.Arrays.copyOf(SLOTS, count * 2);
         SLOTS[count++] = this;
     }
 
@@ -64,12 +75,14 @@ public final class MeshUploadBudget<T> {
             }
         }
         if (!any) return;
+        // Allow batches of small meshes without turning a busy tick into a long GL upload stall.
+        deadline = System.nanoTime() + 2_000_000L;
         int next = -1;
-        for (int pass = 0; pass < PER_SOURCE; pass++) {
+        for (int pass = 0; pass < maxPasses; pass++) {
             for (int i = 0; i < count; i++) {
                 int index = (first + i) % count;
                 var slot = SLOTS[index];
-                if (!slot.active || (pass != 0 && slot.waiting != null)) continue;
+                if (!slot.active || pass >= slot.perTick || (pass != 0 && slot.waiting != null)) continue;
                 if (slot.drainOne() && next < 0) next = (index + 1) % count;
             }
         }
@@ -87,7 +100,7 @@ public final class MeshUploadBudget<T> {
         for (T result; (result = queue.peek()) != null; ) {
             // 负数表示已清理的失效或失败结果，零字节模型仍需替换旧网格。
             long size = prepare.applyAsLong(result);
-            if (size > 0 && uploads != 0 && (uploads >= MAX_UPLOADS || size > LIMIT - bytes)) {
+            if (size > 0 && uploads != 0 && (uploads >= MAX_UPLOADS || size > LIMIT - bytes || System.nanoTime() >= deadline)) {
                 age = waiting == result ? age + 1 : 1;
                 waiting = result;
                 // 队首推迟时仍清理后续过期结果，及时归还烘焙名额。
