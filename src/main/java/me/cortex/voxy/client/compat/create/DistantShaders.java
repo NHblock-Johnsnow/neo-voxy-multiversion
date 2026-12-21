@@ -37,6 +37,10 @@ public final class DistantShaders {
     private static boolean patchFailed;
     private static AbstractRenderPipeline copycatOwner;
     private static Shader copycatOpaque, copycatTranslucent;
+    private static AbstractRenderPipeline tiledOwner;
+    private static Shader tiledPatchedOpaque, tiledPatchedTranslucent;
+    private static Shader tiledPlainOpaque, tiledPlainTranslucent;
+    private static boolean tiledOpaquePatchFailed, tiledTranslucentPatchFailed;
 
     private static final Matrix4f CURVE_MODEL_SCRATCH = new Matrix4f();
 
@@ -65,6 +69,56 @@ public final class DistantShaders {
             else copycatOpaque = shader;
         }
         return shader;
+    }
+
+    public static Shader forTiledPipeline(AbstractRenderPipeline pipeline, boolean translucent) {
+        if (tiledOwner != pipeline) {
+            if (tiledPatchedOpaque != null) tiledPatchedOpaque.free();
+            if (tiledPatchedTranslucent != null) tiledPatchedTranslucent.free();
+            tiledPatchedOpaque = tiledPatchedTranslucent = null;
+            tiledOpaquePatchFailed = tiledTranslucentPatchFailed = false;
+            tiledOwner = pipeline;
+        }
+        boolean failed = translucent ? tiledTranslucentPatchFailed : tiledOpaquePatchFailed;
+        if (!failed) {
+            Shader patched = translucent ? tiledPatchedTranslucent : tiledPatchedOpaque;
+            if (patched == null) {
+                try {
+                    String source = ShaderLoader.parse("voxy:compat/distant.frag");
+                    String fragment = translucent ? pipeline.patchTranslucentShader(null, source)
+                            : pipeline.patchOpaqueShader(null, source);
+                    if (translucent && fragment == null) fragment = pipeline.patchOpaqueShader(null, source);
+                    if (fragment != null) {
+                        patched = Shader.make().define("TILED_ATLAS").define("PATCHED_SHADER")
+                                .defineIf("TRANSLUCENT", translucent)
+                                .addSource(ShaderType.VERTEX, patchedVertex(pipeline))
+                                .addSource(ShaderType.FRAGMENT, fragment)
+                                .compile().name(translucent ? "distant_tiled_patched_translucent" : "distant_tiled_patched_opaque");
+                        if (translucent) tiledPatchedTranslucent = patched;
+                        else tiledPatchedOpaque = patched;
+                    } else {
+                        if (translucent) tiledTranslucentPatchFailed = true;
+                        else tiledOpaquePatchFailed = true;
+                    }
+                } catch (Throwable e) {
+                    if (translucent) tiledTranslucentPatchFailed = true;
+                    else tiledOpaquePatchFailed = true;
+                    Logger.error("Failed to compile shader-pack patched tiled distant shader; falling back to plain", e);
+                }
+            }
+            if (patched != null) return patched;
+        }
+        Shader plain = translucent ? tiledPlainTranslucent : tiledPlainOpaque;
+        if (plain == null) {
+            plain = Shader.make().define("TILED_ATLAS")
+                    .defineIf("TRANSLUCENT", translucent)
+                    .add(ShaderType.VERTEX, "voxy:compat/distant.vert")
+                    .add(ShaderType.FRAGMENT, "voxy:compat/distant.frag")
+                    .compile().name(translucent ? "distant_tiled_plain_translucent" : "distant_tiled_plain_opaque");
+            if (translucent) tiledPlainTranslucent = plain;
+            else tiledPlainOpaque = plain;
+        }
+        return plain;
     }
 
     public static void warmup(AbstractRenderPipeline pipeline) {

@@ -26,6 +26,7 @@ import me.cortex.voxy.commonImpl.compat.littletiles.LittleTilesStore;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -71,10 +72,20 @@ import static org.lwjgl.opengl.GL11C.glDepthFunc;
 import static org.lwjgl.opengl.GL11C.glDepthMask;
 import static org.lwjgl.opengl.GL11C.glDisable;
 import static org.lwjgl.opengl.GL11C.glEnable;
+import static org.lwjgl.opengl.GL11C.glGetInteger;
 import static org.lwjgl.opengl.GL11C.glStencilFunc;
 import static org.lwjgl.opengl.GL11C.glStencilOp;
+import static org.lwjgl.opengl.GL15C.glBindBuffer;
 import static org.lwjgl.opengl.GL20C.glUseProgram;
+import static org.lwjgl.opengl.GL30C.glBindBufferBase;
+import static org.lwjgl.opengl.GL30C.glBindBufferRange;
 import static org.lwjgl.opengl.GL30C.glBindVertexArray;
+import static org.lwjgl.opengl.GL30C.glGetIntegeri;
+import static org.lwjgl.opengl.GL32C.glGetInteger64i;
+import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER;
+import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER_BINDING;
+import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER_SIZE;
+import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER_START;
 
 /** LittleTiles 微方块快照的索引、异步加载/烘焙和远景绘制。 */
 public final class LittleTilesDistantRenderer implements LodPipelineHooks.Renderer, LodPipelineHooks.TranslucentRenderer {
@@ -91,6 +102,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private static final double CANDIDATE_PADDING = 58.0;
     private static final double IN_VANILLA_PRIORITY_PENALTY = 1.0e15;
     private static final long MISSING_CACHE_SENTINEL = Long.MIN_VALUE;
+    private static final int SPRITE_SSBO_SLOT = 1;
     private static final ThreadLocal<TileMesher> THREAD_MESHER = ThreadLocal.withInitial(TileMesher::new);
     private static volatile LittleTilesDistantRenderer active;
 
@@ -125,6 +137,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     });
     private final ExecutorService bakeExecutor;
     private final IdentityHashMap<BlockState, Visual> visuals = new IdentityHashMap<>();
+    private final TiledSpriteTable spriteTable = new TiledSpriteTable();
     private final Reference2LongOpenHashMap<BlockState> sectionStateCache = new Reference2LongOpenHashMap<>();
     private Object cachedShaderIds;
     private long lastLoadFailWarnNanos;
@@ -311,6 +324,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.retries.clear();
         for (Entry entry : residentMeshes) entry.closeMeshes();
         this.residentMeshes.clear();
+        this.spriteTable.reset();
         this.candidatesDirty = true;
         discardCompleted();
     }
@@ -319,6 +333,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     public void logout(ClientPlayerNetworkEvent.LoggingOut event) {
         checkpoint();
         clearMeshes();
+        this.spriteTable.free();
         this.storage = null;
         this.boundEngine = null;
         this.level = null;
@@ -373,8 +388,8 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
 
     private void renderMeshes(AbstractRenderPipeline pipeline,
                               Viewport<?> viewport, int depthFunc, boolean translucent) {
-        if (this.residentMeshes.isEmpty() || this.candidates.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled()
-                || !VoxyConfig.CONFIG.distantLittleTiles) return;
+        if (this.residentMeshes.isEmpty() || this.candidates.isEmpty() || this.spriteTable.isEmpty()
+                || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantLittleTiles) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != this.level) return;
 
@@ -384,6 +399,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         double maxDistanceSq = maxDistance * maxDistance;
         boolean bound = false;
         boolean curved = false;
+        boolean ssboBound = false;
+        int prevGenericSsbo = 0, prevSlotSsbo = 0;
+        long prevSlotStart = 0L, prevSlotSize = 0L;
         try {
             for (Entry entry : this.candidates) {
                 var source = entry.snapshot;
@@ -400,9 +418,14 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 if (!bound) {
                     if (translucent) pipeline.setupAndBindTranslucent(viewport);
                     else pipeline.setupAndBindOpaque(viewport);
-                    (translucent ? DistantShaders.forTranslucentPipeline(pipeline)
-                            : DistantShaders.forPipeline(pipeline, false)).bind();
+                    DistantShaders.forTiledPipeline(pipeline, translucent).bind();
                     DistantShaders.bindTextures();
+                    prevGenericSsbo = glGetInteger(GL_SHADER_STORAGE_BUFFER_BINDING);
+                    prevSlotSsbo = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, SPRITE_SSBO_SLOT);
+                    prevSlotStart = prevSlotSsbo == 0 ? 0L : glGetInteger64i(GL_SHADER_STORAGE_BUFFER_START, SPRITE_SSBO_SLOT);
+                    prevSlotSize = prevSlotSsbo == 0 ? 0L : glGetInteger64i(GL_SHADER_STORAGE_BUFFER_SIZE, SPRITE_SSBO_SLOT);
+                    this.spriteTable.bind(SPRITE_SSBO_SLOT);
+                    ssboBound = true;
                     curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
                     glEnable(GL_DEPTH_TEST);
                     glDepthFunc(depthFunc);
@@ -432,6 +455,14 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 glStencilFunc(GL_EQUAL, 1, 0x1);
                 glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
             }
+            if (ssboBound) {
+                if (prevSlotSsbo != 0 && prevSlotSize > 0) {
+                    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, SPRITE_SSBO_SLOT, prevSlotSsbo, prevSlotStart, prevSlotSize);
+                } else {
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, SPRITE_SSBO_SLOT, prevSlotSsbo);
+                }
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, prevGenericSsbo);
+            }
         }
     }
 
@@ -439,12 +470,16 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
 
     private static CpuMeshes bake(LittleTilesCompat.SectionSnapshot snapshot, MaterialSample[] materials) {
         boolean[] transparent = new boolean[materials.length];
-        for (int i = 0; i < materials.length; i++) transparent[i] = materials[i].translucent;
+        boolean[] nonOccluding = new boolean[materials.length];
+        for (int i = 0; i < materials.length; i++) {
+            transparent[i] = materials[i].translucent;
+            nonOccluding[i] = materials[i].nonOccluding;
+        }
         TileMesher mesher = THREAD_MESHER.get();
         var out = new Output(materials);
         boolean ok = false;
         try {
-            mesher.load(snapshot.data(), transparent);
+            mesher.load(snapshot.data(), transparent, nonOccluding);
             mesher.emit(out);
             var opaque = out.opaque == null ? null : out.opaque.assemble();
             try {
@@ -518,6 +553,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             }
             // U×V 分别指向下、南、西，反面按相反顺序输出。
             boolean forward = side == 0 || side == 3 || side == 4;
+            int tint = (m.tintedFaces & (1 << side)) != 0 ? m.tintedTint : m.baseTint;
+            float spriteId = m.spriteIds[side];
+            float spriteFlags = m.spriteFlags[side];
             for (int i = 0; i < 4; i++) {
                 int j = forward ? i : (4 - i) & 3;
                 float a = (j == 1 || j == 2 ? u + w : u) * step;
@@ -529,8 +567,8 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                     y = Math.clamp(y, bounds.minY, bounds.maxY);
                     z = Math.clamp(z, bounds.minZ, bounds.maxZ);
                 }
-                builder.rawVertex(x, y, z, m.u[side], m.v[side], light >>> 4, Math.max(light & 15, m.emission),
-                        SHADE[side], side, m.tint, m.alpha, m.customId);
+                builder.rawVertex(x, y, z, spriteId, spriteFlags, light >>> 4, Math.max(light & 15, m.emission),
+                        SHADE[side], side, tint, m.alpha, m.customId);
             }
         }
     }
@@ -541,43 +579,118 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 | (((a & 255) * (b & 255) / 255) & 255);
     }
 
-    private record Visual(float[] u, float[] v, boolean translucent, int customId) {}
+    private record Visual(int[] spriteIds, int[] spriteFlags, int tintedFaces,
+                          boolean translucent, boolean nonOccluding, int customId) {}
 
-    private static Visual visual(BlockState state, Object shaderIds) {
+    private static int defaultOrient(int face) {
+        return switch (face) {
+            case 0 -> 4;
+            case 1 -> 0;
+            case 2 -> 6;
+            case 3 -> 4;
+            case 4 -> 4;
+            case 5 -> 6;
+            default -> 0;
+        };
+    }
+
+    private static float quadArea2D(BakedQuad quad, int face) {
+        int[] v = quad.getVertices();
+        float p0 = Float.intBitsToFloat(v[face < 4 ? 0 : 2]);
+        float q0 = Float.intBitsToFloat(v[face < 2 ? 2 : 1]);
+        float sum = 0.0f;
+        float pp = p0, pq = q0;
+        for (int i = 1; i <= 4; i++) {
+            int base = (i & 3) * 8;
+            float p = Float.intBitsToFloat(v[base + (face < 4 ? 0 : 2)]);
+            float q = Float.intBitsToFloat(v[base + (face < 2 ? 2 : 1)]);
+            sum += pp * q - p * pq;
+            pp = p;
+            pq = q;
+        }
+        return Math.abs(sum) * 0.5f;
+    }
+
+    private static int deriveOrient(BakedQuad quad, int face, TextureAtlasSprite sprite) {
+        float du = sprite.getU1() - sprite.getU0();
+        float dv = sprite.getV1() - sprite.getV0();
+        if (Math.abs(du) < 1e-9f || Math.abs(dv) < 1e-9f) return defaultOrient(face);
+        float invDu = 1.0f / du;
+        float invDv = 1.0f / dv;
+        int[] verts = quad.getVertices();
+        int pOff = face < 4 ? 0 : 2;
+        int qOff = face < 2 ? 2 : 1;
+        float sUp = 0.0f, sUq = 0.0f, sVp = 0.0f, sVq = 0.0f;
+        for (int i = 0; i < 4; i++) {
+            int a = i * 8;
+            int b = ((i + 1) & 3) * 8;
+            float dp = Float.intBitsToFloat(verts[b + pOff]) - Float.intBitsToFloat(verts[a + pOff]);
+            float dq = Float.intBitsToFloat(verts[b + qOff]) - Float.intBitsToFloat(verts[a + qOff]);
+            float nu = (Float.intBitsToFloat(verts[b + 4]) - Float.intBitsToFloat(verts[a + 4])) * invDu;
+            float nv = (Float.intBitsToFloat(verts[b + 5]) - Float.intBitsToFloat(verts[a + 5])) * invDv;
+            sUp += nu * dp;
+            sUq += nu * dq;
+            sVp += nv * dp;
+            sVq += nv * dq;
+        }
+        float straight = Math.abs(sUp) + Math.abs(sVq);
+        float swapped = Math.abs(sUq) + Math.abs(sVp);
+        if (Math.max(straight, swapped) < 1e-4f) return defaultOrient(face);
+        if (straight >= swapped) {
+            return (sUp < 0.0f ? 2 : 0) | (sVq < 0.0f ? 4 : 0);
+        }
+        return 1 | (sUq < 0.0f ? 2 : 0) | (sVp < 0.0f ? 4 : 0);
+    }
+
+    private static Visual visual(BlockState state, Object shaderIds, TiledSpriteTable sprites) {
         var model = Minecraft.getInstance().getBlockRenderer().getBlockModel(state);
         var data = ModelData.EMPTY;
-        float[] u = new float[6], v = new float[6];
+        int[] spriteIds = new int[6], spriteFlags = new int[6];
         var random = RandomSource.create(42);
         var layers = model.getRenderTypes(state, random, data);
-        boolean translucent = false;
-        for (var layer : layers) if (layer == RenderType.translucent()) translucent = true;
+        boolean translucent = false, cutout = false;
+        for (var layer : layers) {
+            if (layer == RenderType.translucent()) translucent = true;
+            else if (layer == RenderType.cutout() || layer == RenderType.cutoutMipped()) cutout = true;
+        }
+        boolean nonOccluding = translucent || (cutout && !state.canOcclude());
+        int tintedFaces = 0;
         for (Direction direction : DIRECTIONS) {
-            TextureAtlasSprite sprite = null;
-            for (int pass = 0; pass < 2 && sprite == null; pass++) {
+            int face = direction.get3DDataValue();
+            BakedQuad bestQuad = null;
+            float bestArea = 0.0f;
+            for (int pass = 0; pass < 2 && bestQuad == null; pass++) {
                 for (var layer : layers) {
                     random.setSeed(42);
                     var quads = model.getQuads(state, pass == 0 ? direction : null, random, data, layer);
                     for (var quad : quads) {
                         if (pass == 0 || quad.getDirection() == direction) {
-                            sprite = quad.getSprite();
-                            break;
+                            float area = quadArea2D(quad, face);
+                            if (area > 1e-6f && area > bestArea + 1e-4f) {
+                                bestArea = area;
+                                bestQuad = quad;
+                            }
                         }
                     }
-                    if (sprite != null) break;
                 }
             }
-            if (sprite == null) sprite = model.getParticleIcon(data);
-            int face = direction.get3DDataValue();
-            u[face] = (sprite.getU0() + sprite.getU1()) * 0.5f;
-            v[face] = (sprite.getV0() + sprite.getV1()) * 0.5f;
+            TextureAtlasSprite sprite = bestQuad != null ? bestQuad.getSprite() : model.getParticleIcon(data);
+            if (bestQuad == null || bestQuad.isTinted()) tintedFaces |= 1 << face;
+            int orient = bestQuad != null ? deriveOrient(bestQuad, face, sprite) : defaultOrient(face);
+            int minDim = Math.max(1, Math.min(sprite.contents().width(), sprite.contents().height()));
+            int maxMip = Math.clamp(31 - Integer.numberOfLeadingZeros(minDim), 0, 15);
+            spriteFlags[face] = (maxMip << 3) | orient;
+            spriteIds[face] = sprites.register(sprite.getU0(), sprite.getV0(),
+                    sprite.getU1() - sprite.getU0(), sprite.getV1() - sprite.getV0());
         }
-        return new Visual(u, v, translucent, lookupShaderMaterialId(state, shaderIds));
+        return new Visual(spriteIds, spriteFlags, tintedFaces, translucent, nonOccluding, lookupShaderMaterialId(state, shaderIds));
     }
 
     private MaterialSample[] prepareMaterials(LittleTilesCompat.SectionSnapshot snapshot) {
         var mc = Minecraft.getInstance();
         Object shaderIds = currentShaderIds();
         if (shaderIds != this.cachedShaderIds) {
+            // 仅清理 visuals 缓存，不能 reset spriteTable，避免显存中既有网格的 spriteId 失配。
             this.visuals.clear();
             this.cachedShaderIds = shaderIds;
         }
@@ -598,7 +711,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                     lastState = state;
                     lastVisual = this.visuals.get(state);
                     if (lastVisual == null) {
-                        lastVisual = visual(state, shaderIds);
+                        lastVisual = visual(state, shaderIds, this.spriteTable);
                         this.visuals.put(state, lastVisual);
                     }
                     long packed = cache.getLong(state);
@@ -613,10 +726,13 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 }
                 int color = material.color();
                 int alpha = (color >>> 24) & 0xFF;
-                int tint = color & 0xFFFFFF;
-                if (lastBlockTint != -1) tint = multiply(tint, lastBlockTint);
-                samples[i] = new MaterialSample(lastVisual.u, lastVisual.v, tint, alpha,
-                        lastVisual.translucent || alpha < 255, lastEmission, lastVisual.customId);
+                int baseTint = color & 0xFFFFFF;
+                int tintedTint = lastBlockTint != -1 ? multiply(baseTint, lastBlockTint) : baseTint;
+                boolean translucent = lastVisual.translucent || alpha < 255;
+                boolean nonOccluding = lastVisual.nonOccluding || alpha < 255;
+                samples[i] = new MaterialSample(lastVisual.spriteIds, lastVisual.spriteFlags,
+                        baseTint, tintedTint, lastVisual.tintedFaces, alpha, translucent, nonOccluding,
+                        lastEmission, lastVisual.customId);
             }
             return samples;
         } finally {
@@ -972,6 +1088,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.sectionStateCache.clear();
         for (var entry : this.residentMeshes) entry.closeMeshes();
         this.residentMeshes.clear();
+        this.spriteTable.reset();
         this.sections.clear();
         this.deletedSections.clear();
         this.spatialBuckets.clear();
@@ -1268,8 +1385,8 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     }
 
     private record Update(SectionStorage storage, LittleTilesCompat.SectionSnapshot snapshot, boolean saved) {}
-    private record MaterialSample(float[] u, float[] v, int tint, int alpha, boolean translucent,
-                                  int emission, int customId) {}
+    private record MaterialSample(int[] spriteIds, int[] spriteFlags, int baseTint, int tintedTint, int tintedFaces,
+                                  int alpha, boolean translucent, boolean nonOccluding, int emission, int customId) {}
     private record CpuMeshes(DistantMeshBuilder.CpuMesh opaque, DistantMeshBuilder.CpuMesh translucent) {
         void free() {
             if (opaque != null) opaque.free();

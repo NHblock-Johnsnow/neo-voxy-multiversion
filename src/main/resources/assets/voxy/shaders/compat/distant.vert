@@ -11,6 +11,11 @@ layout(location = 4) in uint aFace;
 //Tint (biome grass/foliage colour etc.), white for untinted geometry
 layout(location = 5) in vec4 aColor;
 layout(location = 6) in uint aCustomId;
+#ifdef TILED_ATLAS
+layout(std430, binding = 1) readonly buffer TiledSpriteTable {
+    vec4 uSpriteRects[];
+};
+#endif
 #if !defined(UNIFORM_LIGHT) && !defined(TRAIN_DEPTH_REPLAY) && !defined(TRANSLUCENT)
 #define STATIC_BATCH
 layout(location = 7) in vec3 aOrigin;
@@ -39,6 +44,10 @@ layout(location = 2) out float fShade;
 layout(location = 3) flat out uint fFace;
 layout(location = 4) out vec4 fColor;
 layout(location = 5) flat out uint fCustomId;
+#ifdef TILED_ATLAS
+layout(location = 6) flat out vec4 fSpriteRect;
+layout(location = 7) flat out float fSpriteMaxMip;
+#endif
 
 #ifdef TRAIN_DEPTH_REPLAY
 layout(location = 8) uniform mat4 uLodTransform;
@@ -94,7 +103,20 @@ void main() {
     #ifdef PATCHED_SHADER
     gl_Position.xy += distantTaaShift() * gl_Position.w;
     #endif
+    #ifdef TILED_ATLAS
+    uint spriteId = uint(aUv.x + 0.5);
+    uint spriteFlags = uint(aUv.y + 0.5);
+    uint orient = spriteFlags & 7u;
+    fSpriteRect = uSpriteRects[spriteId];
+    fSpriteMaxMip = float(spriteFlags >> 3u);
+    vec2 tileUv = (aFace < 2u) ? aPos.xz : (aFace < 4u ? aPos.xy : aPos.zy);
+    if ((orient & 1u) != 0u) tileUv = tileUv.yx;
+    if ((orient & 2u) != 0u) tileUv.x = -tileUv.x;
+    if ((orient & 4u) != 0u) tileUv.y = -tileUv.y;
+    fUv = tileUv;
+    #else
     fUv = aUv;
+    #endif
     fColor = aColor;
     fCustomId = aCustomId;
     #ifdef UNIFORM_LIGHT

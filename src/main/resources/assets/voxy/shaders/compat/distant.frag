@@ -10,6 +10,28 @@ layout(location = 3) flat in uint fFace;
 layout(location = 4) in vec4 fColor;
 layout(location = 5) flat in uint fCustomId;
 
+#ifdef TILED_ATLAS
+layout(location = 6) flat in vec4 fSpriteRect;
+layout(location = 7) flat in float fSpriteMaxMip;
+
+vec4 sampleTiledAtlas(vec2 tileUv, out vec2 tile, out vec2 texPos) {
+    vec2 atlasSize = vec2(textureSize(uAtlas, 0));
+    vec2 dxTex = dFdx(tileUv) * fSpriteRect.zw * atlasSize;
+    vec2 dyTex = dFdy(tileUv) * fSpriteRect.zw * atlasSize;
+    float rho2 = max(dot(dxTex, dxTex), dot(dyTex, dyTex));
+    float maxMip = min(float(max(textureQueryLevels(uAtlas) - 1, 0)), fSpriteMaxMip);
+    float lod = clamp(0.5 * log2(max(rho2, 1e-8)), 0.0, maxMip);
+    tile = floor(tileUv);
+    vec2 localUv = tileUv - tile;
+    vec2 halfTexel = (0.5 * exp2(ceil(lod))) / atlasSize;
+    vec2 inset = min(halfTexel, fSpriteRect.zw * 0.499);
+    texPos = clamp(fSpriteRect.xy + localUv * fSpriteRect.zw,
+                   fSpriteRect.xy + inset,
+                   fSpriteRect.xy + fSpriteRect.zw - inset);
+    return textureLod(uAtlas, texPos, lod);
+}
+#endif
+
 #ifdef COPYCAT_OCCLUSION
 layout(binding = 2) uniform sampler2D sourceTerrainDepth;
 layout(location = 8) uniform mat4 sourceToLodClip;
@@ -54,7 +76,15 @@ void main() {
     #ifdef COPYCAT_OCCLUSION
     if (hiddenBySourceTerrain()) discard;
     #endif
+    #ifdef TILED_ATLAS
+    vec2 tile;
+    vec2 texPos;
+    vec4 colour = sampleTiledAtlas(fUv, tile, texPos);
+    #else
+    vec2 tile = vec2(0.0);
+    vec2 texPos = fUv;
     vec4 colour = texture(uAtlas, fUv);
+    #endif
     #ifdef TRANSLUCENT
     //LittleTiles' per-tile alpha is vertex material data, independent of the atlas texel alpha.
     //Fold it into sampledColour so both the plain path and shader-pack patches retain it.
@@ -67,7 +97,7 @@ void main() {
     #ifndef TRANSLUCENT
     colour.a = 1.0;
     #endif
-    voxy_emitFragment(VoxyFragmentParameters(colour, vec2(0.0), fUv, fFace, 0u, fLightUv,
+    voxy_emitFragment(VoxyFragmentParameters(colour, tile, texPos, fFace, 0u, fLightUv,
             vec4(fColor.rgb, 1.0), fCustomId));
     #else
     vec3 light = texture(uLightMap, fLightUv).rgb;

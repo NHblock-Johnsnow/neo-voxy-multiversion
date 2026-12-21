@@ -15,9 +15,11 @@ final class TileMesher {
     private final int[] starts = new int[128], ends = new int[128];
     private final int[] votes = new int[8];
     private boolean[] translucent;
+    private boolean[] nonOccluding;
 
-    void load(TileBoxes data, boolean[] translucent) {
+    void load(TileBoxes data, boolean[] translucent, boolean[] nonOccluding) {
         this.translucent = translucent;
+        this.nonOccluding = nonOccluding;
         grid = first;
         grid.reset();
         int offset = 0;
@@ -52,6 +54,7 @@ final class TileMesher {
         first.reset();
         second.reset();
         translucent = null;
+        nonOccluding = null;
     }
 
     boolean reduce() {
@@ -118,7 +121,7 @@ final class TileMesher {
                         if (border) neighbor = slab + sign < 0 || slab + sign >= 16 ? null
                                 : grid.blocks[key + (sign << (axis * 4))];
                         if (block.length == 1 && (!border || neighbor != null && neighbor.length == 1
-                                && (block[0] >>> 8 == neighbor[0] >>> 8 || !translucent[(neighbor[0] >>> 8) - 1]))) continue;
+                                && (block[0] >>> 8 == neighbor[0] >>> 8 || !nonOccluding[(neighbor[0] >>> 8) - 1]))) continue;
                         int x0 = (key >> (u * 4) & 15) * 8, y0 = (key >> (v * 4) & 15) * 8;
                         for (int y = 0; y < 8; y++) {
                             int row = y0 + y;
@@ -127,7 +130,7 @@ final class TileMesher {
                                 int a = block[block.length == 1 ? 0 : base + layer * dn];
                                 if (a == 0) continue;
                                 int b = neighbor == null ? 0 : neighbor[neighbor.length == 1 ? 0 : base + (adj & 7) * dn];
-                                if (b != 0 && ((a >>> 8) == (b >>> 8) || !translucent[(b >>> 8) - 1])) continue;
+                                if (b != 0 && ((a >>> 8) == (b >>> 8) || !nonOccluding[(b >>> 8) - 1])) continue;
                                 mask[row * 128 + x0 + x] = a;
                                 starts[row] = Math.min(starts[row], x0 + x);
                                 ends[row] = Math.max(ends[row], x0 + x + 1);
