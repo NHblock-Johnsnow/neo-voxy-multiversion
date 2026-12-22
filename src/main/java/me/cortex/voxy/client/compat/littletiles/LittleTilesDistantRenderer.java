@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.compat.littletiles;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
@@ -41,7 +42,6 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.model.data.ModelData;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -92,11 +92,10 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private static final Direction[] DIRECTIONS = Direction.values();
     private static final int BUCKET_SHIFT = 3;
     private static final int BUCKET_BLOCKS = 16 << BUCKET_SHIFT;
-    private static final int BAKE_THREADS = Math.clamp(Runtime.getRuntime().availableProcessors() / 4, 2, 4);
-    private static final int MAX_PRELOADED = 48;
+    private static final int BAKE_THREADS = Runtime.getRuntime().availableProcessors() < 8 ? 1 : 2;
+    private static final int MAX_PRELOADED = 32;
     private static final int MAX_LOADS_IN_FLIGHT = 8;
-    private static final int MAX_LOAD_SUBMITS_PER_TICK = 16;
-    private static final int MAX_BAKES_IN_FLIGHT = Math.max(8, BAKE_THREADS * 3);
+    private static final int MAX_BAKES_IN_FLIGHT = 4;
     private static final int MAX_BAKE_CHECKS_PER_TICK = 32;
     private static final int BASELINE_CHUNKS_PER_TICK = 8;
     private static final double CANDIDATE_PADDING = 58.0;
@@ -106,7 +105,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private static final ThreadLocal<TileMesher> THREAD_MESHER = ThreadLocal.withInitial(TileMesher::new);
     private static volatile LittleTilesDistantRenderer active;
 
-    private final ConcurrentLinkedQueue<Update> updates = new ConcurrentLinkedQueue<>();
+    private final IdentityHashMap<SectionStorage, Long2ObjectLinkedOpenHashMap<Update>> updates = new IdentityHashMap<>();
     private final ConcurrentLinkedQueue<LoadResult> completedLoads = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<BakeResult> completedBakes = new ConcurrentLinkedQueue<>();
     private final MeshUploadBudget<BakeResult> uploads = new MeshUploadBudget<>(
@@ -119,6 +118,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private final Long2ObjectOpenHashMap<LongLinkedOpenHashSet> spatialBuckets = new Long2ObjectOpenHashMap<>();
     private final ReferenceLinkedOpenHashSet<Entry> candidates = new ReferenceLinkedOpenHashSet<>();
     private final NativeDepthProtection.Candidates<Entry> nativeCandidates = new NativeDepthProtection.Candidates<>();
+    private int opaqueCount, translucentCount;
     private final HashSet<Entry> residentMeshes = new HashSet<>();
     private final PriorityQueue<Entry> loadQueue = new PriorityQueue<>(
             Comparator.<Entry>comparingDouble(e -> e.loadPriority).thenComparingLong(e -> e.key));
@@ -127,6 +127,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private final ReferenceLinkedOpenHashSet<Entry> readyToBakeQueue = new ReferenceLinkedOpenHashSet<>();
     private final TreeSet<Entry> retries = new TreeSet<>(
             Comparator.<Entry>comparingLong(e -> e.retryAfterNanos).thenComparingLong(e -> e.key));
+    private final TreeSet<Entry> readRetries = new TreeSet<>(retries.comparator());
     private final HashSet<Entry> queuedBake = new HashSet<>();
     private final LongLinkedOpenHashSet baking = new LongLinkedOpenHashSet();
     private final ExecutorService loadExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -150,8 +151,8 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     private int lastRefreshX = Integer.MIN_VALUE, lastRefreshY = Integer.MIN_VALUE, lastRefreshZ = Integer.MIN_VALUE;
     private boolean pressure;
     private volatile Vec3 candidateCenter;
+    private double vanillaReach;
     private double lastCandidateDistance = -1;
-    private int lastCandidateRadius = -1;
     private boolean candidatesDirty = true;
 
     public LittleTilesDistantRenderer() {
@@ -170,7 +171,11 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         LittleTilesDistantRenderer renderer = active;
         if (renderer != null) {
             synchronized (renderer.updates) {
-                renderer.updates.add(new Update(storage, snapshot, saved));
+                long key = LittleTilesStore.key(snapshot.sx(), snapshot.sy(), snapshot.sz());
+                var queue = renderer.updates.computeIfAbsent(storage, ignored -> new Long2ObjectLinkedOpenHashMap<>());
+                // 只对已经落盘的非空数据卸载载荷。
+                if (saved && !snapshot.empty() && queue.size() >= MAX_PRELOADED) snapshot = marker(key);
+                queue.put(key, new Update(snapshot, saved));
             }
         }
     }
@@ -212,7 +217,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         // 先消费实时更新与 key 基线，再刷新候选集，确保首帧即可获得 candidateCenter 并按距离排序。
         int drainedUpdates = drainUpdates(this.baseline == null ? 256 : 192, updateCenter, prefetchDistanceSq);
         if (drainedUpdates < 256) {
-            drainBaseline(BASELINE_CHUNKS_PER_TICK);
+            drainBaseline(updateCenter, prefetchDistanceSq);
         }
         if (enabled && !sections.isEmpty()) {
             refreshCandidates(camera, maxDistance, prefetchDistanceSq);
@@ -254,24 +259,24 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                     carried.put(key, LittleTilesCompat.empty(BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key)));
                 }
             }
-            var incoming = new ArrayList<Update>();
-            // 旧存储可能已关闭；只迁移内存快照，空快照也要保留以免删除的模型复活。
-            Update update;
-            while ((update = this.updates.poll()) != null) {
-                if (update.storage == engine.storage) incoming.add(update);
-                else if (sameLevel && update.storage == this.storage) {
-                    var snapshot = update.snapshot;
-                    carried.put(LittleTilesStore.key(snapshot.sx(), snapshot.sy(), snapshot.sz()), snapshot);
-                }
+            var incoming = updates.remove(engine.storage);
+            var outgoing = updates.remove(this.storage);
+            if (sameLevel && outgoing != null) {
+                outgoing.long2ObjectEntrySet().forEach(e -> {
+                    var snap = e.getValue().snapshot;
+                    if (snap.data() != null || previous != null) carried.put(e.getLongKey(), snap);
+                    else carried.remove(e.getLongKey());
+                });
             }
+            updates.clear();
             clearMeshes();
             this.level = level;
             this.storage = engine.storage;
             this.boundEngine = engine;
             startBaseline(engine);
-            for (var pending : incoming) {
-                var snap = pending.snapshot;
-                carried.remove(LittleTilesStore.key(snap.sx(), snap.sy(), snap.sz()));
+            if (incoming != null) {
+                updates.put(engine.storage, incoming);
+                incoming.keySet().forEach((long key) -> carried.remove(key));
             }
             if (engine.littleTiles != null) {
                 carried.long2ObjectEntrySet().removeIf(e -> !engine.littleTiles.reserveMigration(e.getLongKey(), e.getValue()));
@@ -282,32 +287,50 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 for (var entry : carried.long2ObjectEntrySet()) {
                     if (entry.getValue().empty()) this.deletedSections.add(entry.getLongKey());
                 }
-                engine.acquireRef();
-                if (previous != null) previous.acquireRef();
+                boolean acquired = false, heldPrevious = false;
                 try {
+                    engine.acquireRef();
+                    acquired = true;
+                    if (previous != null) {
+                        previous.acquireRef();
+                        heldPrevious = true;
+                    }
                     loadExecutor.execute(() -> {
                         try {
-                            for (var entry : carried.long2ObjectEntrySet()) {
+                            var it = carried.long2ObjectEntrySet().iterator();
+                            while (it.hasNext()) {
+                                var entry = it.next();
                                 var token = entry.getValue();
                                 var snapshot = token.data() != null ? token
                                         : LittleTilesStore.load(previous.storage, token.sx(), token.sy(), token.sz());
                                 engine.littleTiles.migrate(entry.getLongKey(), token, snapshot);
+                                it.remove();
                             }
                         } finally {
-                            if (previous != null) previous.releaseRef();
-                            engine.releaseRef();
+                            releaseReservations(engine, carried);
+                            releaseEngines(engine, previous);
                         }
                     });
-                } catch (RejectedExecutionException e) {
-                    if (previous != null) previous.releaseRef();
-                    engine.releaseRef();
+                } catch (RuntimeException | Error e) {
+                    releaseReservations(engine, carried);
+                    if (acquired) releaseEngines(engine, heldPrevious ? previous : null);
+                    if (!(e instanceof RejectedExecutionException)) throw e;
                     Logger.error("Scheduling LittleTiles storage migration", e);
                 }
             }
-            for (var pending : incoming) {
-                this.updates.add(pending);
-            }
         }
+    }
+
+    private static void releaseEngines(WorldEngine engine, WorldEngine previous) {
+        try {
+            if (previous != null) previous.releaseRef();
+        } finally {
+            engine.releaseRef();
+        }
+    }
+
+    private static void releaseReservations(WorldEngine engine, Long2ObjectOpenHashMap<LittleTilesCompat.SectionSnapshot> pending) {
+        for (var e : pending.long2ObjectEntrySet()) engine.littleTiles.finish(e.getLongKey(), e.getValue());
     }
 
     @Override
@@ -317,12 +340,17 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.sectionStateCache.clear();
         // 旧异步结果沿用现有代次门禁丢弃，仍占额度直到实际完成。
         this.worldGeneration++;
+        for (var entry : sections.values()) {
+            entry.readFailures = 0;
+            entry.bakeComplete = false;
+        }
+        readRetries.clear();
         this.loadQueue.clear();
         this.queuedLoad.clear();
         this.readyToBakeQueue.clear();
         this.queuedBake.clear();
         this.retries.clear();
-        for (Entry entry : residentMeshes) entry.closeMeshes();
+        for (Entry entry : residentMeshes) closeMeshes(entry);
         this.residentMeshes.clear();
         this.spriteTable.reset();
         this.candidatesDirty = true;
@@ -338,7 +366,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.boundEngine = null;
         this.level = null;
         this.storageLoaded = false;
-        this.updates.clear();
+        synchronized (updates) { updates.clear(); }
     }
 
     // ---- 绘制 ----------------------------------------------------------
@@ -388,7 +416,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
 
     private void renderMeshes(AbstractRenderPipeline pipeline,
                               Viewport<?> viewport, int depthFunc, boolean translucent) {
-        if (this.residentMeshes.isEmpty() || this.candidates.isEmpty() || this.spriteTable.isEmpty()
+        if ((translucent ? translucentCount : opaqueCount) == 0 || this.candidates.isEmpty()
                 || !VoxyConfig.CONFIG.isRenderingEnabled() || !VoxyConfig.CONFIG.distantLittleTiles) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != this.level) return;
@@ -476,17 +504,18 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     // ---- CPU 烘焙与材质采样 -------------------------------------------
 
     private static CpuMeshes bake(LittleTilesCompat.SectionSnapshot snapshot, MaterialSample[] materials) {
-        boolean[] transparent = new boolean[materials.length];
-        boolean[] nonOccluding = new boolean[materials.length];
+        TileMesher mesher = THREAD_MESHER.get();
+        mesher.prepare(materials.length);
+        boolean[] transparent = mesher.translucent;
+        boolean[] nonOccluding = mesher.nonOccluding;
         for (int i = 0; i < materials.length; i++) {
             transparent[i] = materials[i].translucent;
             nonOccluding[i] = materials[i].nonOccluding;
         }
-        TileMesher mesher = THREAD_MESHER.get();
         var out = new Output(materials);
         boolean ok = false;
         try {
-            mesher.load(snapshot.data(), transparent, nonOccluding);
+            mesher.load(snapshot.data());
             mesher.emit(out);
             var opaque = out.opaque == null ? null : out.opaque.assemble();
             try {
@@ -545,6 +574,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         int limit = Integer.MAX_VALUE, quads;
 
         Output(MaterialSample[] materials) { this.materials = materials; }
+
+        @Override
+        public boolean exceeded() { return quads > limit; }
 
         @Override
         public void face(int side, int plane, int u, int v, int w, int h, int id, int light) {
@@ -662,24 +694,39 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         }
         boolean nonOccluding = translucent || (cutout && !state.canOcclude());
         int tintedFaces = 0;
+        BakedQuad[] fallback = null;
         for (Direction direction : DIRECTIONS) {
             int face = direction.get3DDataValue();
             BakedQuad bestQuad = null;
             float bestArea = 0.0f;
-            for (int pass = 0; pass < 2 && bestQuad == null; pass++) {
-                for (var layer : layers) {
-                    random.setSeed(42);
-                    var quads = model.getQuads(state, pass == 0 ? direction : null, random, data, layer);
-                    for (var quad : quads) {
-                        if (pass == 0 || quad.getDirection() == direction) {
-                            float area = quadArea2D(quad, face);
-                            if (area > 1e-6f && area > bestArea + 1e-4f) {
-                                bestArea = area;
-                                bestQuad = quad;
+            for (var layer : layers) {
+                random.setSeed(42);
+                for (var quad : model.getQuads(state, direction, random, data, layer)) {
+                    float area = quadArea2D(quad, face);
+                    if (area > bestArea + 1e-4f) {
+                        bestArea = area;
+                        bestQuad = quad;
+                    }
+                }
+            }
+            if (bestQuad == null) {
+                // 无方向面按朝向分组，每层只查询一次。
+                if (fallback == null) {
+                    fallback = new BakedQuad[6];
+                    float[] areas = new float[6];
+                    for (var layer : layers) {
+                        random.setSeed(42);
+                        for (var quad : model.getQuads(state, null, random, data, layer)) {
+                            int side = quad.getDirection().get3DDataValue();
+                            float area = quadArea2D(quad, side);
+                            if (area > areas[side] + 1e-4f) {
+                                areas[side] = area;
+                                fallback[side] = quad;
                             }
                         }
                     }
                 }
+                bestQuad = fallback[face];
             }
             TextureAtlasSprite sprite = bestQuad != null ? bestQuad.getSprite() : model.getParticleIcon(data);
             if (bestQuad == null || bestQuad.isTinted()) tintedFaces |= 1 << face;
@@ -705,7 +752,6 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         var samples = new MaterialSample[materials.size()];
         var pos = new BlockPos(snapshot.sx() * 16 + 8, snapshot.sy() * 16 + 8, snapshot.sz() * 16 + 8);
         var cache = this.sectionStateCache;
-        cache.clear();
         try {
             BlockState lastState = null;
             Visual lastVisual = null;
@@ -771,27 +817,27 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
 
     private void refreshCandidates(Vec3 center, double maxDistance, double maxDistanceSq) {
         double cameraX = center.x, cameraY = center.y, cameraZ = center.z;
-        int bucketX = Math.floorDiv((int) Math.floor(cameraX), BUCKET_BLOCKS);
-        int bucketZ = Math.floorDiv((int) Math.floor(cameraZ), BUCKET_BLOCKS);
         int refreshX = (int) Math.floor(cameraX);
         int refreshY = (int) Math.floor(cameraY);
         int refreshZ = (int) Math.floor(cameraZ);
-        int radius = Math.max(1, (int) Math.ceil((maxDistance + CANDIDATE_PADDING) / BUCKET_BLOCKS) + 1);
+        int bucketX = Math.floorDiv(refreshX, BUCKET_BLOCKS), bucketZ = Math.floorDiv(refreshZ, BUCKET_BLOCKS);
         boolean tight = DistantMesh.memoryPressure();
         if (tight == pressure && !this.candidatesDirty && !nativeCandidates.needsRefresh() && bucketX == this.lastBucketX && bucketZ == this.lastBucketZ
                 && maxDistance == this.lastCandidateDistance && Math.abs(refreshY - this.lastRefreshY) < 32
-                && radius == this.lastCandidateRadius && Math.abs(refreshX - this.lastRefreshX) < 32
+                && Math.abs(refreshX - this.lastRefreshX) < 32
                 && Math.abs(refreshZ - this.lastRefreshZ) < 32) return;
 
+        int radius = Math.max(1, (int) Math.ceil((maxDistance + CANDIDATE_PADDING) / BUCKET_BLOCKS) + 1);
         pressure = tight;
         candidateCenter = center;
-        double vanillaReach = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0 + 24.0;
+        vanillaReach = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0 + 24.0;
         nativeCandidates.reset(cameraX, cameraZ, 32);
         for (Entry entry : candidates) {
-            if (entry.saved && !entry.hasMesh() && entry.snapshot.data() != null
-                    && distanceSq(entry.snapshot, cameraX, cameraY, cameraZ) > maxDistanceSq) {
-                entry.unloadData();
-            }
+            boolean evictable = entry.saved && !entry.hasMesh() && entry.snapshot.data() != null;
+            if (!evictable && entry.readFailures != 4) continue;
+            if (distanceSq(entry.snapshot, cameraX, cameraY, cameraZ) <= maxDistanceSq) continue;
+            if (evictable) entry.unloadData();
+            entry.readFailures = 0;
         }
         this.candidates.clear();
         this.loadQueue.clear();
@@ -809,7 +855,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 if (entry.bakeComplete) continue;
                 if (entry.snapshot.data() != null) {
                     if (!this.baking.contains(key) && this.queuedBake.add(entry)) this.readyToBakeQueue.add(entry);
-                } else if (!entry.loadFailed && !this.loading.contains(key) && this.queuedLoad.add(entry)) {
+                } else if (entry.canRead() && !loading.contains(key) && queuedLoad.add(entry)) {
                     entry.loadPriority = computeLoadPriority(entry.snapshot, cameraX, cameraZ, distSq, vanillaReach);
                     this.loadQueue.add(entry);
                 }
@@ -821,7 +867,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         for (var iterator = this.residentMeshes.iterator(); iterator.hasNext();) {
             Entry entry = iterator.next();
             if (distanceSq(entry.snapshot, cameraX, cameraY, cameraZ) > farSq) {
-                entry.closeMeshes();
+                closeMeshes(entry);
                 if (entry.saved) entry.unloadFar();
                 iterator.remove();
             }
@@ -831,23 +877,31 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.lastRefreshX = refreshX;
         this.lastRefreshY = refreshY;
         this.lastRefreshZ = refreshZ;
-        this.lastCandidateRadius = radius;
         this.lastCandidateDistance = maxDistance;
         this.candidatesDirty = false;
     }
 
+    private boolean preloadFull() {
+        return queuedBake.size() + loading.size() + baking.size() >= MAX_PRELOADED;
+    }
+
     private void scheduleLoads(double cameraX, double cameraY, double cameraZ, double maxDistanceSq) {
+        if (loadQueue.isEmpty() && readRetries.isEmpty()) return;
         var engine = this.boundEngine;
         if (engine == null || !engine.isLive()) return;
-        int submitted = 0;
-        while (submitted < MAX_LOAD_SUBMITS_PER_TICK
-                && this.loading.size() < MAX_LOADS_IN_FLIGHT
-                && (this.readyToBakeQueue.size() + this.loading.size() + this.baking.size()) < MAX_PRELOADED
+        long now = System.nanoTime();
+        while (!readRetries.isEmpty() && now - readRetries.first().retryAfterNanos >= 0) {
+            Entry retry = readRetries.pollFirst();
+            if (candidates.contains(retry) && !loading.contains(retry.key)) queueRead(retry);
+            else retry.readFailures = 0;
+        }
+        while (this.loading.size() < MAX_LOADS_IN_FLIGHT
+                && !preloadFull()
                 && !this.loadQueue.isEmpty()) {
             Entry entry = this.loadQueue.poll();
-            this.queuedLoad.remove(entry);
+            if (!this.queuedLoad.remove(entry)) continue;
             long key = entry.key;
-            if (this.sections.get(key) != entry || entry.bakeComplete || entry.loadFailed
+            if (this.sections.get(key) != entry || entry.bakeComplete
                     || entry.snapshot.data() != null || this.loading.contains(key)) continue;
             if (distanceSq(entry.snapshot, cameraX, cameraY, cameraZ) > maxDistanceSq) continue;
             int generation = this.worldGeneration;
@@ -855,74 +909,99 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             int sx = entry.snapshot.sx(), sy = entry.snapshot.sy(), sz = entry.snapshot.sz();
             engine.acquireRef();
             this.loading.add(key);
-            submitted++;
             try {
                 this.loadExecutor.execute(() -> {
                     LittleTilesCompat.SectionSnapshot loaded = null;
                     var center = candidateCenter;
                     boolean valid = generation == worldGeneration && revision == entry.revision
                             && center != null && distanceSq(sx, sy, sz, center.x, center.y, center.z) <= maxDistanceSq;
-                    boolean attempted = false;
+                    ReadState state = ReadState.CANCELLED;
                     try {
                         if (valid) {
-                            attempted = true;
-                            loaded = LittleTilesStore.load(engine.storage, sx, sy, sz);
+                            byte[] raw = engine.storage.getAux(LittleTilesStore.TABLE, key);
+                            if (raw == null) state = ReadState.MISSING;
+                            else {
+                                loaded = LittleTilesStore.decode(raw);
+                                state = loaded != null && loaded.sx() == sx && loaded.sy() == sy && loaded.sz() == sz
+                                        ? ReadState.OK : ReadState.CORRUPT;
+                            }
                         }
-                    } catch (Throwable failure) {
+                    } catch (Exception failure) {
+                        state = ReadState.IO;
                         Logger.error("Loading LittleTiles LOD snapshot", failure);
                     } finally {
-                        engine.releaseRef();
-                    }
-                    synchronized (completedLoads) {
-                        completedLoads.add(new LoadResult(key, generation, revision, loaded, attempted));
+                        try {
+                            engine.releaseRef();
+                        } finally {
+                            completedLoads.add(new LoadResult(entry, generation, revision, loaded, state));
+                        }
                     }
                 });
             } catch (RejectedExecutionException e) {
                 engine.releaseRef();
                 this.loading.remove(key);
+                retryRead(entry);
                 Logger.error("Scheduling LittleTiles LOD load", e);
                 break;
             }
         }
     }
 
+    private void queueRead(Entry entry) {
+        if (!queuedLoad.add(entry)) return;
+        var c = candidateCenter;
+        entry.loadPriority = computeLoadPriority(entry.snapshot, c.x, c.z, distanceSq(entry.snapshot, c.x, c.y, c.z), vanillaReach);
+        loadQueue.add(entry);
+    }
+
+    private void retryRead(Entry entry) {
+        if (++entry.readFailures > 3) return;
+        int seconds = entry.readFailures == 1 ? 1 : entry.readFailures == 2 ? 5 : 30;
+        entry.retryAfterNanos = System.nanoTime() + seconds * 1_000_000_000L;
+        readRetries.add(entry);
+    }
+
     private void drainCompletedLoads(Vec3 camera, double maxDistanceSq) {
         LoadResult r;
-        while ((r = this.completedLoads.poll()) != null) {
-            this.loading.remove(r.key);
-            if (r.generation != this.worldGeneration) continue;
-            Entry entry = this.sections.get(r.key);
-            if (entry == null || entry.revision != r.revision || entry.bakeComplete) continue;
-            if (r.loaded == null) {
-                boolean inRange = distanceSq(entry.snapshot, camera.x, camera.y, camera.z) <= maxDistanceSq;
-                if (!inRange) {
-                    // 已离开加载范围，重新靠近后刷新会再次加入 loadQueue。
-                    continue;
-                }
-                if (!r.attempted) {
-                    // 短暂折返取消了本次读取，但当前仍在范围内，标记脏位以重新入队。
-                    this.candidatesDirty = true;
-                    continue;
-                }
-                entry.loadFailed = true;
-                entry.bakeComplete = true;
+        while ((r = completedLoads.poll()) != null) {
+            long key = r.owner.key;
+            loading.remove(key);
+            Entry entry = sections.get(key);
+            if (entry == null || entry.bakeComplete || entry.snapshot.data() != null) continue;
+            if (distanceSq(entry.snapshot, camera.x, camera.y, camera.z) > maxDistanceSq) {
+                entry.readFailures = 0;
+                continue;
+            }
+            // 旧任务只归还名额，重新安排当前区段。
+            if (r.generation != worldGeneration || entry != r.owner || entry.revision != r.revision || r.state == ReadState.CANCELLED) {
+                entry.readFailures = 0;
+                queueRead(entry);
+                continue;
+            }
+            if (r.state == ReadState.IO) {
+                retryRead(entry);
+                continue;
+            }
+            if (r.state != ReadState.OK) {
+                entry.readFailures = -1;
                 long now = System.nanoTime();
-                if (now - this.lastLoadFailWarnNanos > 10_000_000_000L || this.lastLoadFailWarnNanos == 0L) {
-                    this.lastLoadFailWarnNanos = now;
-                    Logger.warn("LittleTiles LOD section missing or unreadable at ["
-                            + entry.snapshot.sx() + ", " + entry.snapshot.sy() + ", " + entry.snapshot.sz() + "]");
+                if (now - lastLoadFailWarnNanos > 10_000_000_000L || lastLoadFailWarnNanos == 0L) {
+                    lastLoadFailWarnNanos = now;
+                    Logger.warn("LittleTiles LOD " + r.state + " at " + BlockPos.of(key));
                 }
                 continue;
             }
+            entry.readFailures = 0;
             entry.snapshot = r.loaded;
             entry.holders = r.loaded.holders();
             entry.holdersScanned = true;
             entry.recordHash(r.loaded);
-            if (!this.baking.contains(r.key) && this.queuedBake.add(entry)) this.readyToBakeQueue.add(entry);
+            if (!this.baking.contains(key) && this.queuedBake.add(entry)) this.readyToBakeQueue.add(entry);
         }
     }
 
     private void scheduleBakes(double cameraX, double cameraY, double cameraZ, double maxDistanceSq) {
+        if (readyToBakeQueue.isEmpty() && retries.isEmpty()) return;
         int remaining = MAX_BAKE_CHECKS_PER_TICK;
         long now = System.nanoTime();
         while (remaining > 0 && !this.retries.isEmpty() && now - this.retries.first().retryAfterNanos >= 0) {
@@ -1014,7 +1093,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 throw failure;
             }
             translucent = DistantMeshBuilder.upload(result.mesh.translucent);
-            entry.closeMeshes();
+            closeMeshes(entry);
+            if (opaque != null) opaqueCount++;
+            if (translucent != null) translucentCount++;
             entry.opaqueMesh = opaque;
             entry.translucentMesh = translucent;
             entry.bakeComplete = true;
@@ -1031,6 +1112,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     }
 
     private void pauseBakes() {
+        if (!bakingEnabled && completedLoads.isEmpty() && completedBakes.isEmpty()) return;
         if (this.bakingEnabled) {
             this.bakingEnabled = false;
             this.worldGeneration++;
@@ -1046,12 +1128,11 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
 
     private void discardCompleted() {
         this.uploads.reset();
-        synchronized (this.completedLoads) {
-            LoadResult load;
-            while ((load = this.completedLoads.poll()) != null) {
-                this.loading.remove(load.key);
-                this.candidatesDirty = true;
-            }
+        LoadResult load;
+        while ((load = completedLoads.poll()) != null) {
+            loading.remove(load.owner.key);
+            load.owner.readFailures = 0;
+            candidatesDirty = true;
         }
         synchronized (this.completedBakes) {
             BakeResult result;
@@ -1089,14 +1170,29 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         return ((long) x << 32) ^ (z & 0xFFFFFFFFL);
     }
 
+    private void closeMeshes(Entry entry) {
+        if (entry.opaqueMesh != null) {
+            entry.opaqueMesh.free();
+            entry.opaqueMesh = null;
+            opaqueCount--;
+        }
+        if (entry.translucentMesh != null) {
+            entry.translucentMesh.free();
+            entry.translucentMesh = null;
+            translucentCount--;
+        }
+        entry.bakeComplete = false;
+    }
+
     private void clearMeshes() {
         this.visuals.clear();
         this.cachedShaderIds = null;
         this.sectionStateCache.clear();
-        for (var entry : this.residentMeshes) entry.closeMeshes();
+        for (var entry : this.residentMeshes) closeMeshes(entry);
         this.residentMeshes.clear();
         this.spriteTable.reset();
         this.sections.clear();
+        readRetries.clear();
         this.deletedSections.clear();
         this.spatialBuckets.clear();
         this.nativeCandidates.clear();
@@ -1110,7 +1206,6 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.lastBucketX = this.lastBucketZ = Integer.MIN_VALUE;
         this.lastRefreshX = this.lastRefreshY = this.lastRefreshZ = Integer.MIN_VALUE;
         this.lastCandidateDistance = -1;
-        this.lastCandidateRadius = -1;
         this.candidateCenter = null;
         this.candidatesDirty = true;
         discardCompleted();
@@ -1123,11 +1218,21 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
     }
 
     private int drainUpdates(int limit, Vec3 camera, double maxDistanceSq) {
-        Update update;
         int applied = 0;
-        while (applied < limit && (update = this.updates.poll()) != null) {
+        while (applied < limit) {
+            Update update;
+            synchronized (updates) {
+                // 丢弃旧世界迟到的发布，避免长期持有已关闭的存储。
+                if (applied == 0 && updates.size() > 1) updates.keySet().removeIf(key -> key != storage);
+                var queue = updates.get(storage);
+                if (queue == null) {
+                    if (!updates.isEmpty()) updates.clear();
+                    break;
+                }
+                if (queue.isEmpty()) break;
+                update = queue.removeFirst();
+            }
             applied++;
-            if (update.storage != this.storage) continue;
             installSnapshot(update.snapshot, update.saved, camera, maxDistanceSq);
         }
         return applied;
@@ -1137,8 +1242,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         long key = LittleTilesStore.key(snapshot.sx(), snapshot.sy(), snapshot.sz());
 
         Entry old = this.sections.get(key);
-        if (old != null && snapshot.data() != null && old.matchesContent(snapshot)) {
-            old.saved |= saved;
+        if (old != null && snapshot.data() != null && !snapshot.empty() && old.matchesContent(snapshot)) {
+            old.saved = saved;
+            if (!saved && old.snapshot.data() == null) old.snapshot = snapshot;
             if (old.holders == null && snapshot.holders() != null) {
                 old.holders = snapshot.holders();
                 old.holdersScanned = true;
@@ -1146,9 +1252,11 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             return;
         }
         if (old != null) {
-            this.queuedLoad.remove(old);
+            // 标记替换标记时保留已有队列位置，避免重复入堆。
+            if (snapshot.empty()) this.queuedLoad.remove(old);
             this.readyToBakeQueue.remove(old);
             this.retries.remove(old);
+            this.readRetries.remove(old);
             this.queuedBake.remove(old);
         }
         if (snapshot.empty()) {
@@ -1156,7 +1264,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
                 this.sections.remove(key);
                 removeFromSpatialIndex(key, old);
                 old.revision++;
-                old.closeMeshes();
+                closeMeshes(old);
                 this.residentMeshes.remove(old);
             }
             this.deletedSections.add(key);
@@ -1177,23 +1285,19 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             entry.revision++;
             entry.snapshot = snapshot;
             entry.bakeComplete = false;
-            entry.loadFailed = false;
-            if (snapshot.holders() != null) {
-                entry.holders = snapshot.holders();
-                entry.holdersScanned = true;
-            }
-            if (snapshot.data() != null) entry.recordHash(snapshot);
+            entry.readFailures = 0;
+            entry.holders = snapshot.holders();
+            entry.holdersScanned = entry.holders != null;
+            if (snapshot.data() == null) entry.hasHash = false;
         }
         entry.saved = saved;
-        if (saved && !near && !entry.hasMesh() && snapshot.data() != null) entry.unloadData();
+        if (saved && snapshot.data() != null && (!near || preloadFull())) entry.unloadData();
         if (near && !this.candidatesDirty) {
             if (entry.snapshot.data() != null) {
+                this.queuedLoad.remove(entry);
                 if (!this.baking.contains(key) && this.queuedBake.add(entry)) this.readyToBakeQueue.add(entry);
-            } else if (!entry.loadFailed && !this.loading.contains(key) && this.queuedLoad.add(entry)) {
-                double vanillaReach = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0 + 24.0;
-                double distSq = distanceSq(entry.snapshot, camera.x, camera.y, camera.z);
-                entry.loadPriority = computeLoadPriority(entry.snapshot, camera.x, camera.z, distSq, vanillaReach);
-                this.loadQueue.add(entry);
+            } else if (entry.readFailures == 0 && !this.loading.contains(key)) {
+                queueRead(entry);
             }
         }
     }
@@ -1203,15 +1307,12 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         this.baseline = new KeyBaseline(engine, LittleTilesStore.TABLE);
     }
 
-    private void drainBaseline(int maxChunks) {
+    private void drainBaseline(Vec3 camera, double radiusSq) {
         if (this.baseline == null) return;
-        final boolean[] added = {false};
-        this.baseline.drain(maxChunks, key -> {
+        this.baseline.drain(BASELINE_CHUNKS_PER_TICK, key -> {
             if (this.sections.containsKey(key) || this.deletedSections.contains(key)) return;
-            installSnapshot(marker(key), true, null, 0.0);
-            added[0] = true;
+            installSnapshot(marker(key), true, camera, radiusSq);
         });
-        if (added[0]) this.candidatesDirty = true;
         if (this.baseline.isFinished()) {
             if (this.baseline.completedSuccessfully() && this.boundEngine != null && this.boundEngine.littleTiles != null) {
                 this.boundEngine.littleTiles.complete();
@@ -1249,34 +1350,6 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
         z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
         return z ^ (z >>> 31);
-    }
-
-    private static long hashA(LittleTilesCompat.SectionSnapshot s) {
-        var materials = s.materials();
-        long h = mix64(0x9E3779B97F4A7C15L ^ materials.size());
-        for (int i = 0; i < materials.size(); i++) {
-            var m = materials.get(i);
-            h = mix64(h ^ (((long) Block.getId(m.state()) << 32) | (m.color() & 0xFFFFFFFFL)));
-        }
-        var data = s.data();
-        h = mix64(h ^ data.groups().length);
-        for (int group : data.groups()) h = mix64(h ^ group);
-        h = mix64(h ^ data.boxes().length);
-        for (long box : data.boxes()) h = mix64(h ^ box);
-        return h;
-    }
-
-    private static long hashB(LittleTilesCompat.SectionSnapshot s) {
-        var materials = s.materials();
-        long h = mix64(0xD1B54A32D192ED03L ^ (materials.size() * 31L));
-        for (int i = 0; i < materials.size(); i++) {
-            var m = materials.get(i);
-            h = mix64(h * 0x9E3779B97F4A7C15L + (((long) m.color() << 32) ^ Block.getId(m.state())));
-        }
-        var data = s.data();
-        for (int group : data.groups()) h = mix64(h * 31L + group);
-        for (long box : data.boxes()) h = mix64(h * 131L + box);
-        return h;
     }
 
     /** 仅扫描 RocksDB 键并按 256 个 key 分块流式交付，避免启动时拷贝/解码全部快照载荷。 */
@@ -1391,7 +1464,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         }
     }
 
-    private record Update(SectionStorage storage, LittleTilesCompat.SectionSnapshot snapshot, boolean saved) {}
+    private record Update(LittleTilesCompat.SectionSnapshot snapshot, boolean saved) {}
     private record MaterialSample(int[] spriteIds, int[] spriteFlags, int baseTint, int tintedTint, int tintedFaces,
                                   int alpha, boolean translucent, boolean nonOccluding, int emission, int customId) {}
     private record CpuMeshes(DistantMeshBuilder.CpuMesh opaque, DistantMeshBuilder.CpuMesh translucent) {
@@ -1400,8 +1473,9 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             if (translucent != null) translucent.free();
         }
     }
-    private record LoadResult(long key, int generation, int revision, LittleTilesCompat.SectionSnapshot loaded,
-                              boolean attempted) {}
+    private enum ReadState { OK, CANCELLED, MISSING, CORRUPT, IO }
+    private record LoadResult(Entry owner, int generation, int revision, LittleTilesCompat.SectionSnapshot loaded,
+                              ReadState state) {}
     // 取消的任务只归还在途名额，空快照不会触发失败重试。
     private record BakeResult(long key, int generation, LittleTilesCompat.SectionSnapshot snapshot,
                               CpuMeshes mesh) {}
@@ -1420,7 +1494,7 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
         long hashA, hashB;
         boolean hasHash;
         double loadPriority;
-        boolean loadFailed;
+        int readFailures;
         DistantMesh opaqueMesh;
         DistantMesh translucentMesh;
         long bucket;
@@ -1438,16 +1512,39 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             if (snapshot.data() != null) recordHash(snapshot);
         }
 
-        void recordHash(LittleTilesCompat.SectionSnapshot s) {
-            this.hashA = LittleTilesDistantRenderer.hashA(s);
-            this.hashB = LittleTilesDistantRenderer.hashB(s);
-            this.hasHash = true;
+        boolean recordHash(LittleTilesCompat.SectionSnapshot s) {
+            var materials = s.materials();
+            long a = mix64(0x9E3779B97F4A7C15L ^ materials.size());
+            long b = mix64(0xD1B54A32D192ED03L ^ (materials.size() * 31L));
+            for (int i = 0; i < materials.size(); i++) {
+                var m = materials.get(i);
+                int id = Block.getId(m.state());
+                a = mix64(a ^ ((long) id << 32 | m.color() & 0xFFFFFFFFL));
+                b = mix64(b * 0x9E3779B97F4A7C15L + (((long) m.color() << 32) ^ id));
+            }
+            var data = s.data();
+            a = mix64(a ^ data.groups().length);
+            for (int group : data.groups()) {
+                a = mix64(a ^ group);
+                b = mix64(b * 31L + group);
+            }
+            a = mix64(a ^ data.boxes().length);
+            for (long box : data.boxes()) {
+                a = mix64(a ^ box);
+                b = mix64(b * 131L + box);
+            }
+            boolean same = hasHash && hashA == a && hashB == b;
+            hashA = a;
+            hashB = b;
+            hasHash = true;
+            return same;
         }
 
         boolean matchesContent(LittleTilesCompat.SectionSnapshot other) {
-            if (this.snapshot.data() != null) return this.snapshot.sameContent(other);
-            return this.hasHash && this.hashA == LittleTilesDistantRenderer.hashA(other)
-                    && this.hashB == LittleTilesDistantRenderer.hashB(other);
+            if (snapshot.data() == null) return recordHash(other) && readFailures == 0;
+            if (snapshot.sameContent(other)) return true;
+            recordHash(other);
+            return false;
         }
 
         /** 烘焙上传后仅释放快照体素载荷，保留 holders 与内容哈希用于原生深度保护和去重。 */
@@ -1460,17 +1557,14 @@ public final class LittleTilesDistantRenderer implements LodPipelineHooks.Render
             this.snapshot = marker(this.key);
             this.holders = null;
             this.holdersScanned = false;
-            this.loadFailed = false;
+            this.readFailures = 0;
+        }
+
+        boolean canRead() {
+            // 已到期的重试可能尚在优先队列，刷新候选时要保留。
+            return readFailures == 0 || readFailures > 0 && readFailures <= 3 && System.nanoTime() - retryAfterNanos >= 0;
         }
 
         boolean hasMesh() { return opaqueMesh != null || translucentMesh != null; }
-
-        void closeMeshes() {
-            if (opaqueMesh != null) opaqueMesh.free();
-            if (translucentMesh != null) translucentMesh.free();
-            opaqueMesh = null;
-            translucentMesh = null;
-            bakeComplete = false;
-        }
     }
 }

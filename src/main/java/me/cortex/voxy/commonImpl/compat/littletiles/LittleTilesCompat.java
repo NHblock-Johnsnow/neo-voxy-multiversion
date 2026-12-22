@@ -47,52 +47,46 @@ public final class LittleTilesCompat {
     private LittleTilesCompat() {}
 
     public static CapturedChunk capture(LevelChunk chunk, java.util.Collection<BlockEntity> entities) {
-        return collect(chunk, Integer.MIN_VALUE, entities);
+        Access a = captureAccess(chunk, entities);
+        if (a == null) return null;
+        Map<Integer, Builder> grouped = null;
+        for (BlockEntity be : entities) {
+            if (!a.beClass.isInstance(be)) continue;
+            int y = be.getBlockPos().getY() >> 4;
+            if (grouped == null) grouped = new HashMap<>();
+            Builder builder = grouped.computeIfAbsent(y, h -> new Builder(chunk.getPos().x, h, chunk.getPos().z));
+            builder.accept(a, be);
+        }
+        if (grouped == null) return null;
+        var result = new HashMap<Integer, SectionSnapshot>(grouped.size());
+        grouped.forEach((y, b) -> {
+            if (!b.failed) result.put(y, b.finish());
+        });
+        return new CapturedChunk(result);
     }
 
     public static SectionSnapshot captureSection(LevelChunk chunk, int y, java.util.Collection<BlockEntity> entities) {
-        var result = collect(chunk, y, entities);
-        return result == null ? null : result.section(y);
+        Access a = captureAccess(chunk, entities);
+        if (a == null) return null;
+        Builder builder = null;
+        for (BlockEntity be : entities) {
+            if (!a.beClass.isInstance(be) || be.getBlockPos().getY() >> 4 != y) continue;
+            if (builder == null) builder = new Builder(chunk.getPos().x, y, chunk.getPos().z);
+            builder.accept(a, be);
+            if (builder.failed) return null;
+        }
+        return builder == null ? null : builder.finish();
     }
 
-    private static CapturedChunk collect(LevelChunk chunk, int onlyY, java.util.Collection<BlockEntity> entities) {
+    private static Access captureAccess(LevelChunk chunk, java.util.Collection<BlockEntity> entities) {
         if (!ENABLED || chunk == null || reflectionFailed || entities.isEmpty()) return null;
-        Access a;
         try {
-            a = access();
+            return access();
         } catch (ReflectiveOperationException | LinkageError failure) {
             reflectionFailed = true;
             Logger.error("Unsupported LittleTiles API", failure);
             return null;
         }
-        Map<Integer, Builder> grouped = null;
-        for (BlockEntity be : entities) {
-            if (!a.beClass.isInstance(be)) continue;
-            int y = be.getBlockPos().getY() >> 4;
-            if (onlyY != Integer.MIN_VALUE && onlyY != y) continue;
-            if (grouped == null) grouped = new HashMap<>();
-            Builder builder = grouped.computeIfAbsent(y, h -> new Builder(chunk.getPos().x, h, chunk.getPos().z));
-            if (builder.failed) continue;
-            try {
-                if (be.isRemoved() || a.unloaded != null && (boolean) a.unloaded.invoke(be)) builder.failed = true;
-                else builder.entities.add(be);
-            } catch (ReflectiveOperationException | RuntimeException failure) {
-                builder.failed = true;
-                warn(be, failure);
-            }
-        }
-        if (grouped == null) return null;
-        var result = new HashMap<Integer, SectionSnapshot>(grouped.size());
-        grouped.forEach((y, b) -> {
-            if (b.failed) return;
-            try {
-                for (var be : b.entities) b.capture(a, be);
-                result.put(y, b.finish());
-            } catch (ReflectiveOperationException | RuntimeException failure) {
-                warn(b.entities.getFirst(), failure);
-            }
-        });
-        return new CapturedChunk(result);
     }
 
     private static int localIndex(BlockEntity be) {
@@ -244,9 +238,19 @@ public final class LittleTilesCompat {
         final TileBoxes.Builder boxes = new TileBoxes.Builder();
         final Map<Material, Integer> palette = new HashMap<>();
         final List<Material> materials = new ArrayList<>();
-        final ArrayList<BlockEntity> entities = new ArrayList<>();
 
         Builder(int sx, int sy, int sz) { this.sx = sx; this.sy = sy; this.sz = sz; }
+
+        void accept(Access a, BlockEntity be) {
+            if (failed) return;
+            try {
+                if (be.isRemoved() || a.unloaded != null && (boolean) a.unloaded.invoke(be)) failed = true;
+                else capture(a, be);
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                failed = true;
+                warn(be, failure);
+            }
+        }
 
         void capture(Access a, BlockEntity be) throws ReflectiveOperationException {
             int holderIndex = localIndex(be);

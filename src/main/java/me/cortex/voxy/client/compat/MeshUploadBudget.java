@@ -9,9 +9,9 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 
-/** 客户端刻末轮转上传。每个联动每刻最多上传八个在途结果，推迟时保持原队列顺序。 */
+/** 客户端刻末轮转上传。每个联动每刻最多上传四个在途结果，推迟时保持原队列顺序。 */
 public final class MeshUploadBudget<T> {
-    private static final int MAX_UPLOADS = 16, PER_SOURCE = 8;
+    private static final int MAX_UPLOADS = 8, PER_SOURCE = 4;
     private static final long LIMIT = 4L << 20;
     private static final MeshUploadBudget<?>[] SLOTS = new MeshUploadBudget<?>[3];
     private static int count, cursor, uploads, deferred;

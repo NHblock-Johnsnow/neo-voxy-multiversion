@@ -15,6 +15,8 @@ public final class LittleTilesIndex {
     private volatile boolean ready;
 
     private static final class Stripe {
+        // 每条带最多保留16个小快照，命中后精确比较。
+        final SectionSnapshot[] recent = new SectionSnapshot[16];
         final LongOpenHashSet present = new LongOpenHashSet();
         volatile LongOpenHashSet removed;
         final Long2ObjectOpenHashMap<SectionSnapshot> failed = new Long2ObjectOpenHashMap<>();
@@ -124,7 +126,16 @@ public final class LittleTilesIndex {
             if (removed != null) removed.remove(key);
         }
         if (!persistent) return false;
+        int slot = (int) (it.unimi.dsi.fastutil.HashCommon.mix(key) >>> 5) & 15;
+        var previous = s.recent[slot];
+        if (previous != null && previous.sx() == snapshot.sx() && previous.sy() == snapshot.sy()
+                && previous.sz() == snapshot.sz() && previous.sameContent(snapshot)) return true;
+        s.recent[slot] = null;
         boolean ok = LittleTilesStore.save(storage, snapshot);
+        if (ok && !snapshot.empty() && snapshot.data().boxes().length * 8L
+                + snapshot.data().groups().length * 4L + snapshot.materials().size() * 40L + 1024 <= 16384) {
+            s.recent[slot] = snapshot;
+        }
         if (ok) s.failed.remove(key);
         else s.failed.put(key, snapshot);
         return ok;

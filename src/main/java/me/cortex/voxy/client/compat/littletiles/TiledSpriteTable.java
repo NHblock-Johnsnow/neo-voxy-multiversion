@@ -2,6 +2,7 @@ package me.cortex.voxy.client.compat.littletiles;
 
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.MemoryStack;
 
 import java.nio.FloatBuffer;
 import java.util.Arrays;
@@ -52,12 +53,7 @@ final class TiledSpriteTable {
         return id;
     }
 
-    boolean isEmpty() {
-        return this.count == 0;
-    }
-
-    boolean bind(int slot) {
-        if (this.count == 0) return false;
+    void bind(int slot) {
         if (this.buffer == 0) {
             this.buffer = glCreateBuffers();
         }
@@ -68,17 +64,26 @@ final class TiledSpriteTable {
         }
         if (this.uploadedCount < this.count) {
             int delta = this.count - this.uploadedCount;
-            FloatBuffer buf = MemoryUtil.memAllocFloat(delta * 4);
-            try {
-                buf.put(this.data, this.uploadedCount * 4, delta * 4).flip();
-                glNamedBufferSubData(this.buffer, (long) this.uploadedCount * 16L, buf);
-            } finally {
-                MemoryUtil.memFree(buf);
+            if (delta <= 256) {
+                try (var stack = MemoryStack.stackPush()) {
+                    upload(stack.mallocFloat(delta * 4));
+                }
+            } else {
+                FloatBuffer buf = MemoryUtil.memAllocFloat(delta * 4);
+                try {
+                    upload(buf);
+                } finally {
+                    MemoryUtil.memFree(buf);
+                }
             }
             this.uploadedCount = this.count;
         }
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, this.buffer);
-        return true;
+    }
+
+    private void upload(FloatBuffer buf) {
+        buf.put(data, uploadedCount * 4, buf.capacity()).flip();
+        glNamedBufferSubData(buffer, (long) uploadedCount * 16L, buf);
     }
 
     void reset() {

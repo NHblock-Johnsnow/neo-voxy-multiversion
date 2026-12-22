@@ -240,10 +240,9 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
                 || width != srcWidth || height != srcHeight
                 || (this instanceof NormalRenderPipeline && IrisUtil.irisShaderPackEnabled()))
                 ? 1.0f : 0.25f;
-        float quadPadPx = Math.max(1.0f, jitterPx);
         glUniform4f(5,
                 (2.0f * jitterPx) / width, (2.0f * jitterPx) / height,
-                (2.0f * quadPadPx) / width, (2.0f * quadPadPx) / height);
+                2.0f / width, 2.0f / height);
         var boundary = me.cortex.voxy.client.core.rendering.LodBoundaryFade.getDistances();
         glUniform1f(6, boundary.fadeStart());
         glUniform1f(7, boundary.fadeEnd());

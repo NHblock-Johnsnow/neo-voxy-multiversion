@@ -6,28 +6,37 @@ import java.util.Arrays;
 /** 单个烘焙线程复用。稀疏块内按 X、Z、Y 排列，每块 8³ 格。 */
 final class TileMesher {
     interface Faces {
+        default boolean exceeded() { return false; }
         void face(int side, int plane, int u, int v, int width, int height, int material, int light);
     }
 
+    private final int[][] pool = new int[256][];
+    private int pooled;
     private final Grid first = new Grid(), second = new Grid();
     private Grid grid = first;
     private final int[] mask = new int[128 * 128];
     private final int[] starts = new int[128], ends = new int[128];
     private final int[] votes = new int[8];
-    private boolean[] translucent;
-    private boolean[] nonOccluding;
+    boolean[] translucent = new boolean[16];
+    boolean[] nonOccluding = new boolean[16];
 
-    void load(TileBoxes data, boolean[] translucent, boolean[] nonOccluding) {
-        this.translucent = translucent;
-        this.nonOccluding = nonOccluding;
+    void prepare(int count) {
+        if (count <= translucent.length) return;
+        translucent = new boolean[count];
+        nonOccluding = new boolean[count];
+    }
+
+    void load(TileBoxes data) {
         grid = first;
-        grid.reset();
+
         int offset = 0;
         for (int group : data.groups()) {
             long firstBox = data.boxes()[offset];
             // 整个宿主同材质时只保留一个值，内部六向均无需扫描。
             if (group >>> 12 == 1 && (firstBox & 0x3ffff) == 511 << 9) {
-                grid.add(group & 4095, new int[]{value(firstBox)});
+                int key = group & 4095;
+                grid.add(key);
+                grid.solid[key] = value(firstBox);
                 offset++;
                 continue;
             }
@@ -53,8 +62,10 @@ final class TileMesher {
     void release() {
         first.reset();
         second.reset();
-        translucent = null;
-        nonOccluding = null;
+        if (translucent.length > 4096) {
+            translucent = new boolean[16];
+            nonOccluding = new boolean[16];
+        }
     }
 
     boolean reduce() {
@@ -65,12 +76,13 @@ final class TileMesher {
             int[] source = grid.blocks[key];
             int parent = (key >> 1) & 0x777;
             int start = (key & 1) * 4 + (key & 16) * 2 + (key & 256);
-            if (source.length == 1) {
-                if (translucent[(source[0] >>> 8) - 1]) continue;
+            if (source == null) {
+                int solid = grid.solid[key];
+                if (translucent[(solid >>> 8) - 1]) continue;
                 int[] dst = next.block(parent);
                 for (int y = 0; y < 4; y++) for (int z = 0; z < 4; z++) {
                     int row = start + 64 * y + 8 * z;
-                    Arrays.fill(dst, row, row + 4, source[0]);
+                    Arrays.fill(dst, row, row + 4, solid);
                 }
                 continue;
             }
@@ -117,19 +129,21 @@ final class TileMesher {
                     int adj = layer + sign;
                     boolean border = (adj & 7) != adj;
                     for (int key = head; key != -1; key = grid.next[axis][key]) {
-                        int[] block = grid.blocks[key], neighbor = block;
-                        if (border) neighbor = slab + sign < 0 || slab + sign >= 16 ? null
-                                : grid.blocks[key + (sign << (axis * 4))];
-                        if (block.length == 1 && (!border || neighbor != null && neighbor.length == 1
-                                && (block[0] >>> 8 == neighbor[0] >>> 8 || !nonOccluding[(neighbor[0] >>> 8) - 1]))) continue;
+                        int[] block = grid.blocks[key];
+                        if (block == null && !border) continue;
+                        int other = border ? key + (sign << (axis * 4)) : key;
+                        boolean outside = border && (slab + sign < 0 || slab + sign >= 16);
+                        int[] neighbor = outside ? null : grid.blocks[other];
+                        int a0 = grid.solid[key], b0 = outside ? 0 : grid.solid[other];
+                        if (block == null && b0 != 0 && (a0 >>> 8 == b0 >>> 8 || !nonOccluding[(b0 >>> 8) - 1])) continue;
                         int x0 = (key >> (u * 4) & 15) * 8, y0 = (key >> (v * 4) & 15) * 8;
                         for (int y = 0; y < 8; y++) {
                             int row = y0 + y;
                             for (int x = 0; x < 8; x++) {
                                 int base = y * dv + x * du;
-                                int a = block[block.length == 1 ? 0 : base + layer * dn];
+                                int a = block == null ? a0 : block[base + layer * dn];
                                 if (a == 0) continue;
-                                int b = neighbor == null ? 0 : neighbor[neighbor.length == 1 ? 0 : base + (adj & 7) * dn];
+                                int b = neighbor == null ? b0 : neighbor[base + (adj & 7) * dn];
                                 if (b != 0 && ((a >>> 8) == (b >>> 8) || !nonOccluding[(b >>> 8) - 1])) continue;
                                 mask[row * 128 + x0 + x] = a;
                                 starts[row] = Math.min(starts[row], x0 + x);
@@ -139,13 +153,13 @@ final class TileMesher {
                             }
                         }
                     }
-                    if (max >= min) merge(faces, side, slab * 8 + layer + (side & 1), min, max);
+                    if (max >= min && !merge(faces, side, slab * 8 + layer + (side & 1), min, max)) return;
                 }
             }
         }
     }
 
-    private void merge(Faces out, int side, int plane, int min, int max) {
+    private boolean merge(Faces out, int side, int plane, int min, int max) {
         for (int y = min; y <= max; y++) {
             for (int x = starts[y]; x < ends[y]; x++) {
                 int at = y * 128 + x, value = mask[at];
@@ -158,38 +172,56 @@ final class TileMesher {
                 }
                 for (int j = 0; j < h; j++) Arrays.fill(mask, at + j * 128, at + j * 128 + w, 0);
                 out.face(side, plane, x, y, w, h, (value >>> 8) - 1, value & 255);
+                if (out.exceeded()) {
+                    // 提前退出时清掉本切片尚未消费的行。
+                    Arrays.fill(mask, y * 128, (max + 1) * 128, 0);
+                    return false;
+                }
                 x += w - 1;
             }
             starts[y] = 128;
             ends[y] = 0;
         }
+        return true;
     }
 
-    private static final class Grid {
+    private final class Grid {
+        final int[] solid = new int[4096];
+        Grid() { Arrays.fill(head, -1); }
         final int[][] blocks = new int[4096][];
         final int[] used = new int[4096], head = new int[48];
         final int[][] next = new int[3][4096];
         int count;
 
         void reset() {
-            for (int i = 0; i < count; i++) blocks[used[i]] = null;
+            if (count == 0) return;
+            for (int i = 0; i < count; i++) {
+                int key = used[i];
+                if (blocks[key] != null && pooled < pool.length) pool[pooled++] = blocks[key];
+                blocks[key] = null;
+                solid[key] = 0;
+            }
             count = 0;
             Arrays.fill(head, -1);
         }
 
         int[] block(int key) {
             if (blocks[key] != null) return blocks[key];
-            return add(key, new int[512]);
+            add(key);
+            if (pooled == 0) return blocks[key] = new int[512];
+            int[] cells = pool[--pooled];
+            pool[pooled] = null;
+            Arrays.fill(cells, 0);
+            return blocks[key] = cells;
         }
 
-        int[] add(int key, int[] values) {
+        void add(int key) {
             used[count++] = key;
             for (int axis = 0; axis < 3; axis++) {
                 int i = axis * 16 + (key >> (axis * 4) & 15);
                 next[axis][key] = head[i];
                 head[i] = key;
             }
-            return blocks[key] = values;
         }
     }
 }

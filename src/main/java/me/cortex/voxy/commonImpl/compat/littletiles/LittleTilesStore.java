@@ -66,7 +66,7 @@ public final class LittleTilesStore {
         }
         root.put("materials", states);
         var data = snapshot.data();
-        var bytes = new ByteArrayOutputStream(64 + data.groups().length * 4 + data.boxes().length * 8);
+        var bytes = new Payload(64 + data.groups().length * 4 + data.boxes().length * 8);
         var out = new DataOutputStream(bytes);
         out.writeInt(snapshot.sx());
         out.writeInt(snapshot.sy());
@@ -76,24 +76,31 @@ public final class LittleTilesStore {
         out.writeInt(data.boxes().length);
         for (int group : data.groups()) out.writeInt(group);
         for (long box : data.boxes()) out.writeLong(box);
-        return compress(bytes.toByteArray());
+        return bytes.encode();
+    }
+
+    // 直接压缩有效区间，省去整份原文复制。
+    private static final class Payload extends ByteArrayOutputStream {
+        Payload(int capacity) { super(capacity); }
+
+        byte[] encode() { return compress(buf, count); }
     }
 
     // 版本、压缩标记、原始长度。压缩没有收益时直接存原文。
-    private static byte[] compress(byte[] raw) {
-        byte[] encoded = new byte[raw.length + 6];
+    private static byte[] compress(byte[] raw, int length) {
+        byte[] encoded = new byte[length + 6];
         encoded[0] = FORMAT;
-        java.nio.ByteBuffer.wrap(encoded).putInt(2, raw.length);
+        java.nio.ByteBuffer.wrap(encoded).putInt(2, length);
         var compressor = new Deflater(Deflater.BEST_SPEED);
         try {
-            compressor.setInput(raw);
+            compressor.setInput(raw, 0, length);
             compressor.finish();
-            int size = compressor.deflate(encoded, 6, raw.length);
-            if (compressor.finished() && size < raw.length) {
+            int size = compressor.deflate(encoded, 6, length);
+            if (compressor.finished() && size < length) {
                 encoded[1] = 1;
                 return Arrays.copyOf(encoded, size + 6);
             }
-            System.arraycopy(raw, 0, encoded, 6, raw.length);
+            System.arraycopy(raw, 0, encoded, 6, length);
             return encoded;
         } finally {
             compressor.end();
