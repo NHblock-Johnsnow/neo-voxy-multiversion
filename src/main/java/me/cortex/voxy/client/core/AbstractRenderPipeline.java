@@ -20,8 +20,10 @@ import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRende
 import me.cortex.voxy.client.core.rendering.util.DepthFramebuffer;
 import me.cortex.voxy.client.core.rendering.util.DownloadStream;
 import me.cortex.voxy.client.core.util.GPUTiming;
+import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.common.util.TrackedObject;
 import net.minecraft.client.Minecraft;
+import org.joml.Matrix4d;
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
@@ -220,10 +222,10 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glBindTextureUnit(0, depthTexture);
         glBindSampler(0, DEPTH_SAMPLER);
         glUniform2f(1,((float)width)/srcWidth, ((float)height)/srcHeight);
-        INVERSE_MVP.set(viewport.vanillaProjection)
-                .mul(viewport.modelView)
-                .invert()
-                .getToAddress(SCRATCH);
+        INVERSE_MVP_D.set(viewport.vanillaProjection)
+                .mul(MODEL_VIEW_D.set(viewport.modelView))
+                .invert();
+        INVERSE_MVP.set(INVERSE_MVP_D).getToAddress(SCRATCH);
         nglUniformMatrix4fv(2, 1, false, SCRATCH);
         viewport.MVP.getToAddress(SCRATCH);
         nglUniformMatrix4fv(3, 1, false, SCRATCH);
@@ -234,6 +236,14 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         //sides share the one clip-control mode, and only z is affected by it
         glUniform4f(4, ndcRemapScale, ndcRemapBias,
                 1.0f / ndcRemapScale, -ndcRemapBias / ndcRemapScale);
+        float jitterPx = (this.hasTAA() || this.getRenderScalingFactor() != null
+                || width != srcWidth || height != srcHeight
+                || (this instanceof NormalRenderPipeline && IrisUtil.irisShaderPackEnabled()))
+                ? 1.0f : 0.25f;
+        float quadPadPx = Math.max(1.0f, jitterPx);
+        glUniform4f(5,
+                (2.0f * jitterPx) / width, (2.0f * jitterPx) / height,
+                (2.0f * quadPadPx) / width, (2.0f * quadPadPx) / height);
         var boundary = me.cortex.voxy.client.core.rendering.LodBoundaryFade.getDistances();
         glUniform1f(6, boundary.fadeStart());
         glUniform1f(7, boundary.fadeEnd());
@@ -292,6 +302,8 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
     private static final long SCRATCH = MemoryUtil.nmemAlloc(4*4*4);
     private static final Matrix4f INVERSE_MVP = new Matrix4f();
+    private static final Matrix4d INVERSE_MVP_D = new Matrix4d();
+    private static final Matrix4d MODEL_VIEW_D = new Matrix4d();
     protected static void transformBlitDepth(FullscreenBlit blitShader, int srcDepthTex, int dstFB, Viewport<?> viewport, Matrix4f targetTransform) {
         glDisable(GL_STENCIL_TEST);
         glBindFramebuffer(GL30.GL_FRAMEBUFFER, dstFB);

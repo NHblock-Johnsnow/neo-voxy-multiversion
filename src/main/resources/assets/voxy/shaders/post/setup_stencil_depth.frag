@@ -8,6 +8,7 @@ layout(location = 2) uniform mat4 invSrcProjection;
 layout(location = 3) uniform mat4 dstProjection;
 // xy: destination NDC -> window depth; zw: source window -> NDC depth.
 layout(location = 4) uniform vec4 depthRemap;
+layout(location = 5) uniform vec4 nativeDepthPad;
 layout(location = 6) uniform float lodBoundaryFadeStart;
 layout(location = 7) uniform float lodBoundaryFadeEnd;
 layout(location = 8) uniform ivec3 cameraBlockOrigin;
@@ -56,12 +57,20 @@ void main() {
     vec4 cameraRelative = invSrcProjection * sourceClip;
 
     if (boundaryGuardPass == 3) {
-        vec3 pos = cameraRelative.xyz / cameraRelative.w;
-        // 容纳深度量化和矩阵运算误差，保留模型前后的地形淡入。
-        vec3 error = (abs(invSrcProjection[2].xyz) + abs(pos) * abs(invSrcProjection[2].w))
-                * (abs(depthRemap.z) / 16777215.0 / abs(cameraRelative.w)) + 0.001;
-        if (any(greaterThan(abs(pos - center), extent + error))) discard;
-        gl_FragDepth = projectDepth(pos);
+        float wAbs = abs(cameraRelative.w);
+        if (wAbs < 1e-7) discard;
+        // 容纳前向深度插值、D24 量化、float 矩阵点积以及 TAA/缩放亚像素偏移；齐次比较避免远处除以极小 w。
+        vec4 cErr = abs(invSrcProjection[2]) * (abs(depthRemap.z) * (4.0 / 16777215.0))
+                + (abs(invSrcProjection[0] * sourceClip.x)
+                 + abs(invSrcProjection[1] * sourceClip.y)
+                 + abs(invSrcProjection[2] * sourceClip.z)
+                 + abs(invSrcProjection[3])) * (1.5 * 1.1920929e-7)
+                + abs(invSrcProjection[0]) * nativeDepthPad.x
+                + abs(invSrcProjection[1]) * nativeDepthPad.y;
+        vec3 delta = abs(cameraRelative.xyz - center * cameraRelative.w);
+        vec3 limit = (extent + 0.002) * wAbs + cErr.xyz + (abs(center) + extent) * cErr.w;
+        if (any(greaterThan(delta, limit))) discard;
+        gl_FragDepth = projectDepth(cameraRelative.xyz / cameraRelative.w);
         return;
     }
     if (boundaryGuardPass == 2) {
